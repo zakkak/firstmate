@@ -94,6 +94,7 @@ CI caches the pinned ShellCheck and actionlint binaries and skips the download w
 
 CI requires its per-root bounds, so an unenforceable deadline or address-space limit refuses lint rather than running uncapped; the script header owns the envelope, per-root execution contract, and memory fallback.
 Local lint applies the same per-root address-space limit and memory fallback by default wherever the host accepts the limit, without CI's deadline or refusal.
+Unless `FM_LINT_ROOT_MEMORY_KIB` is set, that limit adapts to the memory available to the process, including a cgroup limit, divided among concurrent roots and capped at 12 GiB; the script header owns the exact sizing.
 Its `--list-files` interface exposes partition membership; `tests/fm-lint.test.sh` verifies complete/disjoint executed roots, `--changed` source-aware analysis, definition-file upgrades, and fallback reporting.
 The workflow uploads each partition's quiet telemetry plus its per-root lifecycle sidecar to distinguish analysis cost, memory use, and host contention.
 

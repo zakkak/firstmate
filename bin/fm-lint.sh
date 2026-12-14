@@ -69,9 +69,10 @@
 # process runs under an enforced envelope: a wall deadline
 # (FM_LINT_ROOT_SECONDS, default 1200), a terminate-then-kill cleanup grace
 # (FM_LINT_ROOT_GRACE, default 5), and a per-process address-space limit
-# (FM_LINT_ROOT_MEMORY_KIB, default 12582912 = 12 GiB of virtual address
-# space per analysis process). The sizing rationale and RSS reduction threshold
-# live beside ROOT_MEMORY_KIB below. This is not a resident-memory ceiling;
+# (FM_LINT_ROOT_MEMORY_KIB; its adaptive default is at most 12582912 = 12 GiB
+# of virtual address space per analysis process). The sizing rationale, the
+# adaptive default, and the RSS reduction threshold live beside
+# ROOT_MEMORY_KIB below. This is not a resident-memory ceiling;
 # check aggregate runner RSS in CI. The watchdog uses the shared
 # bin/fm-timeout-lib.sh group-kill pattern, so a deadline or an interrupt
 # removes the owned process group. Bounds mode proves the watchdog can
@@ -1163,14 +1164,98 @@ ROOT_GRACE=${FM_LINT_ROOT_GRACE:-5}
 # tests/fm-pending-reply.test.sh, and
 # tests/fm-launch-prompt-signals-live-e2e.test.sh. CI runs one root per
 # lint job, so worst-case resident demand is ~8 GiB plus runner overhead,
-# inside the 16 GiB runner. Local lint defaults to two workers; two such
-# caps allow ~16 GiB resident plus host overhead, so use FM_LINT_JOBS=1 on
-# smaller local machines. A root that exceeds its cap fails by name.
+# inside the 16 GiB runner. Local lint defaults to two workers, so the
+# adaptive default below gives each root half the share; FM_LINT_JOBS=1 gives
+# one root the whole share on smaller local machines. A root that exceeds its cap fails by name.
 # Never disable, narrow, or redirect source-following to fit a root under
 # the cap. The roots sidecar records each root's peak RSS; roots peaking
 # above about 3 GiB resident are reduction candidates,
 # bin/fm-pending-reply-lib.sh first (its separate dedup fix is PR 5753).
-ROOT_MEMORY_KIB=${FM_LINT_ROOT_MEMORY_KIB:-12582912}
+#
+# Adaptive default: when FM_LINT_ROOT_MEMORY_KIB is unset, the cap is three
+# quarters of the memory available to this process divided by the number of
+# roots that run at once (FM_LINT_JOBS, at most the root count), never above
+# the 12 GiB ceiling. Available memory is the smallest cgroup limit on this
+# process's cgroup path (v2 memory.max, v1 memory.limit_in_bytes) when one is
+# set below physical RAM, else MemTotal from /proc/meminfo. A share below the
+# 2 GiB floor is raised to the floor when the whole per-root share of
+# available memory still covers it; otherwise the cap is that whole share and
+# a one-line warning names it. Where neither source is readable (macOS, for
+# one) the default stays 12 GiB. FM_LINT_MEMINFO, FM_LINT_PROC_CGROUP, and
+# FM_LINT_CGROUP_ROOT override the /proc/meminfo, /proc/self/cgroup, and
+# /sys/fs/cgroup detection paths for tests.
+ROOT_MEMORY_CEILING_KIB=12582912
+ROOT_MEMORY_FLOOR_KIB=2097152
+
+# Smallest numeric limit file from a cgroup directory up to its mount root.
+fm_lint_cgroup_min_bytes() {  # <mount-root> <cgroup-dir> <limit-file>
+  local top=$1 dir=$2 file=$3 value min=
+  while :; do
+    value=$(cat "$dir/$file" 2>/dev/null) || value=
+    case "$value" in
+      ''|*[!0-9]*) ;;
+      *) if [ -z "$min" ] || [ "$value" -lt "$min" ]; then min=$value; fi ;;
+    esac
+    [ "$dir" != "$top" ] && [ "${dir#"$top"/}" != "$dir" ] || break
+    dir=${dir%/*}
+  done
+  printf '%s\n' "$min"
+}
+
+# Memory available to this process in KiB, or nothing when undetectable.
+fm_lint_available_memory_kib() {
+  local total_kib cgroup_root proc_cgroup rel line bytes=
+  total_kib=$(awk '$1 == "MemTotal:" { print $2; exit }' "${FM_LINT_MEMINFO:-/proc/meminfo}" 2>/dev/null)
+  case "$total_kib" in ''|*[!0-9]*) return 0 ;; esac
+  cgroup_root=${FM_LINT_CGROUP_ROOT:-/sys/fs/cgroup}
+  proc_cgroup=${FM_LINT_PROC_CGROUP:-/proc/self/cgroup}
+  while IFS= read -r line; do
+    case "$line" in
+      0::*)
+        rel=${line#0::}
+        bytes=$(fm_lint_cgroup_min_bytes "$cgroup_root" "$cgroup_root${rel%/}" memory.max)
+        ;;
+      *:memory:*|*:memory,*|*,memory:*|*,memory,*)
+        rel=${line#*:*:}
+        bytes=$(fm_lint_cgroup_min_bytes "$cgroup_root/memory" "$cgroup_root/memory${rel%/}" memory.limit_in_bytes)
+        ;;
+      *) continue ;;
+    esac
+    [ -z "$bytes" ] || break
+  done < "$proc_cgroup" 2>/dev/null
+  if [ -n "$bytes" ] && [ "$((bytes / 1024))" -lt "$total_kib" ]; then
+    printf '%s\n' "$((bytes / 1024))"
+  else
+    printf '%s\n' "$total_kib"
+  fi
+}
+
+if [ -n "${FM_LINT_ROOT_MEMORY_KIB:-}" ]; then
+  ROOT_MEMORY_KIB=$FM_LINT_ROOT_MEMORY_KIB
+else
+  ROOT_MEMORY_KIB=$ROOT_MEMORY_CEILING_KIB
+  available_kib=$(fm_lint_available_memory_kib)
+  if [ -n "$available_kib" ] && [ "$available_kib" -gt 0 ]; then
+    concurrent_roots=$JOBS
+    if [ "$ROOT_COUNT" -gt 0 ] && [ "$ROOT_COUNT" -lt "$concurrent_roots" ]; then
+      concurrent_roots=$ROOT_COUNT
+    fi
+    root_share_kib=$((available_kib / concurrent_roots))
+    ROOT_MEMORY_KIB=$((root_share_kib * 3 / 4))
+    if [ "$ROOT_MEMORY_KIB" -gt "$ROOT_MEMORY_CEILING_KIB" ]; then
+      ROOT_MEMORY_KIB=$ROOT_MEMORY_CEILING_KIB
+    elif [ "$ROOT_MEMORY_KIB" -lt "$ROOT_MEMORY_FLOOR_KIB" ]; then
+      if [ "$root_share_kib" -ge "$ROOT_MEMORY_FLOOR_KIB" ]; then
+        ROOT_MEMORY_KIB=$ROOT_MEMORY_FLOOR_KIB
+      else
+        ROOT_MEMORY_KIB=$root_share_kib
+        [ "$ROOT_MEMORY_KIB" -gt 0 ] || ROOT_MEMORY_KIB=1
+        [ "$ROOT_COUNT" -eq 0 ] || printf 'fm-lint.sh: warning: only %s KiB of memory is available per concurrent root, below the %s KiB floor; capping each root at %s KiB.\n' \
+          "$root_share_kib" "$ROOT_MEMORY_FLOOR_KIB" "$ROOT_MEMORY_KIB" >&2
+      fi
+    fi
+  fi
+fi
 for bound_pair in \
   "FM_LINT_ROOT_SECONDS=$ROOT_SECONDS" \
   "FM_LINT_ROOT_GRACE=$ROOT_GRACE" \

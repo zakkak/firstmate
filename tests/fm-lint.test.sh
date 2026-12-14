@@ -429,6 +429,14 @@ fm_lint_bounds_supported() {
   return 0
 }
 
+# fm_lint_large_meminfo <dir>: write a 64 GiB meminfo fixture and print its
+# path, so a default-cap assertion sees the 12 GiB ceiling on any host when
+# paired with FM_LINT_PROC_CGROUP pointing at a missing file.
+fm_lint_large_meminfo() {
+  printf 'MemTotal:       67108864 kB\n' > "$1/meminfo.large"
+  printf '%s\n' "$1/meminfo.large"
+}
+
 # fm_lint_stub_reactive_shellcheck <fakebin-dir>: a ShellCheck stub whose
 # behavior is steered by the basename of the root it is asked to analyze, so
 # bounded-execution tests can mix a hang, a memory-limit death, and clean
@@ -2020,6 +2028,97 @@ test_local_lint_caps_memory_by_default() {
   pass "local lint caps memory by default, honors FM_LINT_UNCAPPED, and warns when the host rejects the cap"
 }
 
+# fm_lint_default_cap <tmp> <fakebin> <name> <jobs> <roots> [env...]: run a
+# stubbed local lint over <roots> clean roots with extra env and print the
+# per-root memory limit its sidecar recorded; output lands in <tmp>/<name>.out.
+fm_lint_default_cap() {
+  local tmp=$1 fakebin=$2 name=$3 jobs=$4 roots=$5 i rc=0
+  local -a paths=()
+  shift 5
+  for ((i = 0; i < roots; i++)); do
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$tmp/$name.$i.sh"
+    paths+=("$tmp/$name.$i.sh")
+  done
+  env PATH="$fakebin:$PATH" FM_LINT_JOBS="$jobs" FM_LINT_REQUIRE_BOUNDS=0 \
+    FM_LINT_PROC_CGROUP="$tmp/no-cgroup" FM_LINT_CGROUP_ROOT="$tmp/no-cgroup-root" "$@" \
+    "$LINT" --telemetry "$tmp/$name.tsv" "${paths[@]}" > "$tmp/$name.out" 2>&1 || rc=$?
+  [ "$rc" -eq 0 ] || fail "the $name default-cap run failed"$'\n'"$(cat "$tmp/$name.out")"
+  awk -F '\t' '$1 == "meta" && $2 == "root_memory_limit_kib" { print $3 }' "$tmp/$name.roots.tsv"
+}
+
+test_root_memory_default_adapts_to_available_memory() {
+  if ! ( ulimit -v 65536 ) 2>/dev/null; then
+    pass "SKIP (host rejects the address-space limit): adaptive memory default check"
+    return
+  fi
+  local tmp fakebin cap mem8 mem64
+  tmp=$(fm_test_tmproot fm-lint-adaptive-cap)
+  fakebin=$(fm_fakebin "$tmp")
+  fm_lint_stub_shellcheck "$fakebin" "$tmp/stub.log"
+  mem8="$tmp/meminfo.8g"
+  mem64="$tmp/meminfo.64g"
+  printf 'MemTotal:        8388608 kB\n' > "$mem8"
+  printf 'MemTotal:       67108864 kB\n' > "$mem64"
+
+  # No cgroup limit: three quarters of MemTotal for one concurrent root.
+  cap=$(fm_lint_default_cap "$tmp" "$fakebin" ram 1 1 FM_LINT_MEMINFO="$mem8")
+  [ "$cap" = 6291456 ] || fail "an 8 GiB host without a cgroup limit capped a root at $cap KiB, expected 6291456"
+
+  # A cgroup v2 limit below RAM, set on an ancestor of this cgroup, wins.
+  mkdir -p "$tmp/cg2/user/session"
+  printf 'max\n' > "$tmp/cg2/user/session/memory.max"
+  printf '4294967296\n' > "$tmp/cg2/user/memory.max"
+  printf '0::/user/session\n' > "$tmp/cgroup.v2"
+  cap=$(fm_lint_default_cap "$tmp" "$fakebin" cgv2 1 1 FM_LINT_MEMINFO="$mem8" \
+    FM_LINT_PROC_CGROUP="$tmp/cgroup.v2" FM_LINT_CGROUP_ROOT="$tmp/cg2")
+  [ "$cap" = 3145728 ] || fail "a 4 GiB cgroup v2 limit capped a root at $cap KiB, expected 3145728"
+
+  # A cgroup v1 memory limit below RAM wins the same way.
+  mkdir -p "$tmp/cg1/memory/job"
+  printf '4294967296\n' > "$tmp/cg1/memory/job/memory.limit_in_bytes"
+  printf '7:cpu,cpuacct:/job\n5:memory:/job\n' > "$tmp/cgroup.v1"
+  cap=$(fm_lint_default_cap "$tmp" "$fakebin" cgv1 1 1 FM_LINT_MEMINFO="$mem8" \
+    FM_LINT_PROC_CGROUP="$tmp/cgroup.v1" FM_LINT_CGROUP_ROOT="$tmp/cg1")
+  [ "$cap" = 3145728 ] || fail "a 4 GiB cgroup v1 limit capped a root at $cap KiB, expected 3145728"
+
+  # A cgroup limit above RAM leaves MemTotal in charge.
+  printf '68719476736\n' > "$tmp/cg2/user/memory.max"
+  cap=$(fm_lint_default_cap "$tmp" "$fakebin" cgbig 1 1 FM_LINT_MEMINFO="$mem8" \
+    FM_LINT_PROC_CGROUP="$tmp/cgroup.v2" FM_LINT_CGROUP_ROOT="$tmp/cg2")
+  [ "$cap" = 6291456 ] || fail "a cgroup limit above RAM capped a root at $cap KiB, expected 6291456"
+
+  # Two concurrent roots split the share; one root under two jobs does not.
+  cap=$(fm_lint_default_cap "$tmp" "$fakebin" jobs2 2 2 FM_LINT_MEMINFO="$mem8")
+  [ "$cap" = 3145728 ] || fail "two concurrent roots were each capped at $cap KiB, expected 3145728"
+  cap=$(fm_lint_default_cap "$tmp" "$fakebin" jobs2one 2 1 FM_LINT_MEMINFO="$mem8")
+  [ "$cap" = 6291456 ] || fail "a lone root under two jobs was capped at $cap KiB, expected 6291456"
+
+  # A large host stops at the 12 GiB ceiling.
+  cap=$(fm_lint_default_cap "$tmp" "$fakebin" ceiling 1 1 FM_LINT_MEMINFO="$mem64")
+  [ "$cap" = 12582912 ] || fail "a 64 GiB host capped a root at $cap KiB, expected the 12582912 ceiling"
+
+  # A share under the floor is raised to it when the whole share covers it.
+  printf 'MemTotal:        2621440 kB\n' > "$tmp/meminfo.2g5"
+  cap=$(fm_lint_default_cap "$tmp" "$fakebin" floor 1 1 FM_LINT_MEMINFO="$tmp/meminfo.2g5")
+  [ "$cap" = 2097152 ] || fail "a 2.5 GiB host capped a root at $cap KiB, expected the 2097152 floor"
+  if grep -q 'below the' "$tmp/floor.out"; then
+    fail "a floor the host can cover still warned"$'\n'"$(cat "$tmp/floor.out")"
+  fi
+
+  # A host whose whole share is under the floor gets that share and one warning.
+  printf 'MemTotal:        1048576 kB\n' > "$tmp/meminfo.1g"
+  cap=$(fm_lint_default_cap "$tmp" "$fakebin" small 1 1 FM_LINT_MEMINFO="$tmp/meminfo.1g")
+  [ "$cap" = 1048576 ] || fail "a 1 GiB host capped a root at $cap KiB, expected its whole 1048576 KiB share"
+  [ "$(grep -c 'below the 2097152 KiB floor' "$tmp/small.out")" -eq 1 ] \
+    || fail "a host below the floor did not warn exactly once"$'\n'"$(cat "$tmp/small.out")"
+
+  # An explicit FM_LINT_ROOT_MEMORY_KIB wins over detection.
+  cap=$(fm_lint_default_cap "$tmp" "$fakebin" explicit 1 1 FM_LINT_MEMINFO="$mem64" \
+    FM_LINT_ROOT_MEMORY_KIB=524288)
+  [ "$cap" = 524288 ] || fail "an explicit FM_LINT_ROOT_MEMORY_KIB was replaced by $cap KiB"
+  pass "the default per-root memory cap adapts to cgroup and RAM limits, concurrency, ceiling, and floor"
+}
+
 test_memory_failure_retries_without_external_sources() {
   local tmp fakebin fixture out rc log rss_kib require_bounds=0 mode
   local -a modes=(uncapped)
@@ -2061,6 +2160,7 @@ SH
     : > "$log"
     rc=0
     out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 \
+      FM_LINT_MEMINFO="$(fm_lint_large_meminfo "$tmp")" FM_LINT_PROC_CGROUP="$tmp/no-cgroup" \
       FM_LINT_REQUIRE_BOUNDS="$([ "$mode" = required ] && echo 1 || echo 0)" \
       FM_LINT_UNCAPPED="$([ "$mode" = uncapped ] && echo 1 || echo 0)" \
       FM_TEST_FALLBACK_LOG="$log" "$LINT" --telemetry "$tmp/pass.$mode.tsv" "$fixture" 2>&1) || rc=$?
@@ -2351,8 +2451,9 @@ test_pinned_shellcheck_memory_limit() {
   # limit - this is what proves the address-space cap leaves GHC enough head
   # room instead of discovering the conflict mid-partition in CI.
   rc=0
-  out=$(FM_LINT_REQUIRE_BOUNDS=1 "$LINT" \
-    --telemetry "$telemetry" "$fixture" 2>&1) || rc=$?
+  out=$(FM_LINT_REQUIRE_BOUNDS=1 \
+    FM_LINT_MEMINFO="$(fm_lint_large_meminfo "$tmp")" FM_LINT_PROC_CGROUP="$tmp/no-cgroup" \
+    "$LINT" --telemetry "$telemetry" "$fixture" 2>&1) || rc=$?
   [ "$rc" -eq 0 ] || fail "pinned ShellCheck did not lint under the default memory limit"$'\n'"$out"
   grep -q $'^meta\tbounds_enforced\t1$' "$roots_log" \
     || fail "the sidecar did not record enforced bounds"
@@ -2433,6 +2534,7 @@ test_roots_sidecar_records_per_root_lifecycle() {
 
   rc=0
   out=$(PATH="$fakebin:$PATH" FM_TEST_STUB_LOG="$stub_log" \
+    FM_LINT_MEMINFO="$(fm_lint_large_meminfo "$tmp")" FM_LINT_PROC_CGROUP="$tmp/no-cgroup" \
     "$LINT" --telemetry "$telemetry" "$alpha" "$beta" "$gamma" 2>&1) || rc=$?
   [ "$rc" -eq 0 ] || fail "a clean bounded run failed"$'\n'"$out"
   [ -f "$roots_log" ] || fail "the run wrote no per-root sidecar beside telemetry"
@@ -2556,6 +2658,7 @@ test_worker_trees_stop_on_signal
 test_root_deadline_names_the_root_and_reaps_the_tree
 test_root_memory_limit_reports_a_named_death
 test_local_lint_caps_memory_by_default
+test_root_memory_default_adapts_to_available_memory
 test_memory_failure_retries_without_external_sources
 test_memory_fallback_spends_only_the_remaining_root_deadline
 test_memory_evidence_outranks_findings_and_signal_reasons
