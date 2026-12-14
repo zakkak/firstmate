@@ -4011,23 +4011,28 @@ Real Herdr.app exercise on 2026-11-02: the official herdr-app 0.1.11 bundle (sha
 ## isx
 
 No live isx verification exists: the adapter has not yet driven a real `isx mcp` server, coordinator instance, or crew instance.
-The adapter was written on 2026-12-14 against the `isx mcp` contract in incus-spawn `docs/MCP.md` at `v0.6.2-261-ge59dc1308`: the coordinator endpoint `https://mcp.isx.internal/mcp` with the `X-Isx-Instance-Secret` header from `/run/isx/instance-secret`, one connection per instance, structured refusals under `_meta["dev.incusspawn/error"]`, idempotency keys on `create_instance` and `delegate`, and `send_message` refused with `wrong_state` while a task runs.
+The adapter was written on 2026-12-14 against the `isx mcp` contract in incus-spawn `docs/MCP.md` at `v0.6.2-261-ge59dc1308`: the coordinator endpoint `https://mcp.isx.internal/mcp` with the `X-Isx-Instance-Secret` header from `/run/isx/instance-secret`, structured refusals under `_meta["dev.incusspawn/error"]`, idempotency keys on `create_instance` and `delegate`, and `send_message` refused with `wrong_state` while a task runs.
+The shared-session broker was written on 2026-12-14 against incus-spawn `v0.6.3-12-ga58823bc4`, read from source: `proxy/src/main/java/dev/incusspawn/proxy/McpBridge.java` keeps one session per instance, ends the previous session on a new `initialize`, routes each POST's answer back by JSON-RPC id, carries notifications on one GET stream, buffers up to 1000 notifications while no stream is open, and answers calls cut off by a session end with an "initialize again" error; `cli/src/main/java/dev/incusspawn/mcp/McpServer.java` runs concurrent calls on virtual threads; and `design/mcp.md` defines `notifications/isx/task_changed`, enabled through `capabilities.experimental`.
 
-The portable suite pins Firstmate's side of that contract against a mocked stdio server selected with `FM_ISX_MCP_COMMAND`:
+The portable suite runs the real broker and call CLI against `tests/isx-fake-bridge.mjs`, a fake of that bridge over plain http on loopback:
 
 ```sh
 bash tests/fm-backend-isx.test.sh
 ```
 
 ```text
-1..6
+1..10
 ok - isx spawn: one instance, prepared paths and base, the launch brief delegated with model and effort
 ok - isx spawn: idempotency keys reuse the instance and task after a failed or lost spawn
 ok - isx spawn: unmapped harnesses, no-mistakes delivery, and secondmates are refused before any instance exists
 ok - isx state: native busy/idle/dead, a line-exact status and report mirror, and interrupt as cancel_task
 ok - isx steer: the record rides into the instance inbox, a finished turn is continued, and the acknowledgement mirrors back
 ok - isx teardown: refuses dirty, unlanded, or left-behind crew work, destroys the instance only after the imported branch landed
+ok - isx broker: syncs of several tasks overlap on one shared session
+ok - isx mirror: notifications, pending steers, and the backstop sweep decide which tasks sync
+ok - isx broker: a crashed broker is restarted on demand and a retried spawn replays its instance and task
+ok - isx broker: a lost session is taken back, a read-only call is retried, and an exec is never sent twice
 FM_TEST_COMPLETE
 ```
 
-The mock reproduces only the shapes and refusal codes the adapter reads, so a passing suite does not prove the HTTP transport, the secret header, session-end behavior, or real delegated agents.
+The fake reproduces only the session rules, shapes, refusal codes, and notifications the adapter reads, so a passing suite does not prove https with the proxy's certificate, the real secret rotation, isx's own task watcher timing, or real delegated agents.

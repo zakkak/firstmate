@@ -4266,6 +4266,7 @@ if [ "$BACKEND" = isx ] && [ "$KIND" = ship ] && [ "$MODE" = local-only ] && [ -
   isx_branch=$(meta_value "$META" branch)
   [ -z "$isx_branch" ] || git -C "$PROJ" branch -d "$isx_branch" >/dev/null 2>&1 || true
 fi
+[ "$BACKEND" != isx ] || fm_backend_isx_forget "$(meta_value "$META" isx_task_id)"
 if [ "$KIND" != secondmate ]; then
   if ! FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" \
       "$SCRIPT_DIR/fm-inactive-reconcile.sh" report "$ID"; then

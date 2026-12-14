@@ -667,7 +667,7 @@ The compatibility helper `fm_backend_agent_alive` continues to collapse those de
 - A rex spawn additionally gates both the `rex` CLI and the running Rex server at API revision 5 or newer and requires `jq` (see [`docs/rex-backend.md`](rex-backend.md) "Setup"), refusing loudly on a missing CLI, an older API revision, or a server that cannot be reached or started.
 - A tern spawn requires `tern` and `jq`, refusing loudly when either is missing (see [`docs/tern-backend.md`](tern-backend.md) "Setup"); bootstrap reports a missing `tern` as `MISSING_MANUAL` with `https://stencil.so/tern`.
 - For hc spawn prerequisites, binary resolution, and compatibility gates, see [`docs/hc-backend.md`](hc-backend.md#setup).
-- An isx spawn requires `curl` and `jq` and a coordinator `isx mcp` server whose approved templates include the configured crew template with the task's agent (see [`docs/isx-backend.md`](isx-backend.md#setup)), refusing on an unreachable server or an unapproved, unbuilt, or unsuitable template.
+- An isx spawn requires `node` and `jq` and a coordinator `isx mcp` server whose approved templates include the configured crew template with the task's agent (see [`docs/isx-backend.md`](isx-backend.md#setup)), refusing on an unreachable server or an unapproved, unbuilt, or unsuitable template.
 
 A backend spawn refusal from a missing dependency, version gate, or unauthenticated socket is terminal for that selected backend; firstmate surfaces it as a blocker instead of silently retrying another backend.
 

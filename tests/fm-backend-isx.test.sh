@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # tests/fm-backend-isx.test.sh - portable coverage for the isx runtime backend
-# (bin/backends/isx.sh, bin/fm-isx-mcp.sh, docs/isx-backend.md).
+# (bin/backends/isx.sh, bin/fm-isx-mcp.sh, bin/fm-isx-broker.mjs,
+# docs/isx-backend.md).
 #
-# No isx is involved: bin/fm-isx-mcp.sh runs a mock stdio MCP server through
-# FM_ISX_MCP_COMMAND. The mock keeps its instances and tasks in a directory,
-# answers the isx tools the adapter calls with isx's own structured shapes and
-# refusal codes, and runs `exec` commands locally with every absolute path in
-# their environment mapped under the instance's own root, so an instance holds
-# a real git clone and real mirrored Firstmate paths. Worker behavior is played
-# by the test writing into that root and flipping the mock task state.
+# No isx is involved: each case runs tests/isx-fake-bridge.mjs, a fake of the
+# isx proxy's MCP bridge that serves the isx tools the adapter calls with
+# isx's own structured shapes, refusal codes, session rules, and
+# isx/task_changed notifications, over plain http on loopback. The real
+# broker and CLI talk to it exactly as they would to mcp.isx.internal. `exec`
+# runs locally with every absolute path mapped under the instance's own root,
+# so an instance holds a real git clone and real mirrored Firstmate paths.
+# Worker behavior is played by the test writing into that root and flipping
+# the fake task state.
 # shellcheck disable=SC2016  # $1.. inside single quotes belong to the bash -c snippet lib forwards.
 set -u
 
@@ -18,174 +21,22 @@ set -u
 SPAWN="$ROOT/bin/fm-spawn.sh"
 TEARDOWN="$ROOT/bin/fm-teardown.sh"
 SEND="$ROOT/bin/fm-send.sh"
+CLI="$ROOT/bin/fm-isx-mcp.sh"
+FAKE="$ROOT/tests/isx-fake-bridge.mjs"
 TMP_ROOT=$(fm_test_tmproot fm-backend-isx)
-MOCK_SERVER="$TMP_ROOT/isx-mock-mcp.sh"
-
-cat > "$MOCK_SERVER" <<'MOCK'
-#!/usr/bin/env bash
-# A mock isx MCP server on stdio (one JSON-RPC message per line).
-set -u
-M=${FM_ISX_MOCK_DIR:?}
-HOME_IN=/home/agentuser
-mkdir -p "$M/instances" "$M/keys" "$M/tasks"
-
-reply() { jq -cn --argjson id "$1" --argjson r "$2" '{jsonrpc:"2.0", id:$id, result:$r}'; }
-ok() { reply "$1" "$(jq -cn --argjson s "$2" '{content:[{type:"text", text:($s|tostring)}], isError:false, structuredContent:$s}')"; }
-err() { reply "$1" "$(jq -cn --arg c "$2" --arg m "$3" '{content:[{type:"text", text:$m}], isError:true, _meta:{"dev.incusspawn/error":{code:$c, message:$m}}}')"; }
-counter() { local n; n=$(cat "$M/counter" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$M/counter"; echo "$n"; }
-root_of() { printf '%s/instances/%s/root' "$M" "$1"; }
-map_path() {
-  case "$2" in
-    '~') printf '%s%s' "$1" "$HOME_IN" ;;
-    '~/'*) printf '%s%s/%s' "$1" "$HOME_IN" "${2#??}" ;;
-    /*) printf '%s%s' "$1" "$2" ;;
-    *) printf '%s%s/%s' "$1" "$HOME_IN" "$2" ;;
-  esac
-}
-task_json() {
-  local t=$1
-  jq -cn --arg t "$t" --arg s "$(cat "$M/tasks/$t/state")" --arg i "$(cat "$M/tasks/$t/instance")" \
-    --argjson r "$(cat "$M/tasks/$t/run")" '{task_id:$t, state:$s, instance:$i, run:$r, last_activity:"2026-01-01T00:00:00Z"}'
-}
-
-tool_call() {
-  local id=$1 name=$2 a=$3 key inst root t tmpl hint n cwd cmd rc k v
-  local -a envargs=()
-  printf '%s %s\n' "$name" "$a" >> "$M/calls.log"
-  if [ -e "$M/fail-$name" ]; then
-    err "$id" "$(cat "$M/fail-$name")" "injected $name failure"
-    return
-  fi
-  case "$name" in
-    list_templates)
-      ok "$id" "$(cat "$M/templates.json")"
-      ;;
-    create_instance)
-      key=$(jq -r '.idempotency_key // empty' <<<"$a")
-      if [ -n "$key" ] && [ -f "$M/keys/$key" ] && [ -d "$(root_of "$(cat "$M/keys/$key")")" ]; then
-        ok "$id" "$(jq -cn --arg i "$(cat "$M/keys/$key")" '{instance:$i, replayed:true, supports_delegate:true}')"
-        return
-      fi
-      tmpl=$(jq -r .template <<<"$a")
-      hint=$(jq -r '.name_hint // "task"' <<<"$a")
-      inst="mcp-$tmpl-$hint-$(counter)"
-      root=$(root_of "$inst")
-      mkdir -p "$root$HOME_IN" "$root/tmp"
-      git clone -q "$FM_ISX_MOCK_REPO" "$root$HOME_IN/$FM_ISX_MOCK_REPO_NAME" 2>/dev/null
-      git -C "$root$HOME_IN/$FM_ISX_MOCK_REPO_NAME" config user.email crew@example.invalid
-      git -C "$root$HOME_IN/$FM_ISX_MOCK_REPO_NAME" config user.name crew
-      [ -z "$key" ] || echo "$inst" > "$M/keys/$key"
-      ok "$id" "$(jq -cn --arg i "$inst" --arg t "$tmpl" --arg w "~/$FM_ISX_MOCK_REPO_NAME" \
-        '{instance:$i, template:$t, workdir:$w, supports_delegate:true, replayed:false}')"
-      ;;
-    exec)
-      inst=$(jq -r .instance <<<"$a")
-      root=$(root_of "$inst")
-      [ -d "$root" ] || { err "$id" not_found "no instance $inst"; return; }
-      cwd=$(map_path "$root" "$(jq -r '.cwd // "~"' <<<"$a")")
-      if [ ! -d "$cwd" ]; then
-        ok "$id" '{"exit_code":1,"stdout":"","stderr":"no such directory","truncated":false,"timed_out":false}'
-        return
-      fi
-      while IFS=$'\t' read -r k v; do
-        [ -n "$k" ] || continue
-        case "$v" in "$root"*) ;; /*) v="$root$v" ;; esac
-        envargs+=("$k=$v")
-      done < <(jq -r '.env // {} | to_entries[] | "\(.key)\t\(.value)"' <<<"$a")
-      cmd=$(jq -r .command <<<"$a")
-      jq -r '.stdin // ""' <<<"$a" > "$M/exec.in"
-      rc=0
-      (cd "$cwd" && env HOME="$root$HOME_IN" TMPDIR="$root/tmp" ${envargs[@]+"${envargs[@]}"} bash -c "$cmd") \
-        < "$M/exec.in" > "$M/exec.out" 2> "$M/exec.err" || rc=$?
-      ok "$id" "$(jq -cn --rawfile o "$M/exec.out" --rawfile e "$M/exec.err" --argjson c "$rc" \
-        '{exit_code:$c, stdout:$o, stderr:$e, truncated:false, timed_out:false}')"
-      ;;
-    delegate)
-      key=$(jq -r '.idempotency_key // empty' <<<"$a")
-      if [ -n "$key" ] && [ -f "$M/keys/$key" ] && [ -d "$M/tasks/$(cat "$M/keys/$key")" ]; then
-        t=$(cat "$M/keys/$key")
-        ok "$id" "$(jq -cn --arg t "$t" --arg i "$(cat "$M/tasks/$t/instance")" '{task_id:$t, instance:$i, kind:"agent", run:1, replayed:true}')"
-        return
-      fi
-      inst=$(jq -r .instance <<<"$a")
-      [ -d "$(root_of "$inst")" ] || { err "$id" not_found "no instance $inst"; return; }
-      t="t$(counter)-mock"
-      mkdir -p "$M/tasks/$t"
-      echo running > "$M/tasks/$t/state"
-      echo "$inst" > "$M/tasks/$t/instance"
-      echo 1 > "$M/tasks/$t/run"
-      printf '%s\n' "$a" > "$M/tasks/$t/args.json"
-      [ -z "$key" ] || echo "$t" > "$M/keys/$key"
-      ok "$id" "$(jq -cn --arg t "$t" --arg i "$inst" --arg ag "$(jq -r .agent <<<"$a")" \
-        '{task_id:$t, instance:$i, kind:"agent", agent:$ag, run:1, replayed:false}')"
-      ;;
-    task_status|task_result)
-      t=$(jq -r .task_id <<<"$a")
-      [ -d "$M/tasks/$t" ] || { err "$id" not_found "no task $t"; return; }
-      if [ "$name" = task_result ]; then
-        ok "$id" "$(task_json "$t" | jq -c --arg r "$(cat "$M/tasks/$t/report" 2>/dev/null)" '. + {report:$r, exit_code:0, is_error:false}')"
-      else
-        ok "$id" "$(task_json "$t")"
-      fi
-      ;;
-    send_message)
-      t=$(jq -r .task_id <<<"$a")
-      [ -d "$M/tasks/$t" ] || { err "$id" not_found "no task $t"; return; }
-      case "$(cat "$M/tasks/$t/state")" in
-        running|attached) err "$id" wrong_state "task $t is running"; return ;;
-      esac
-      jq -r .message <<<"$a" >> "$M/tasks/$t/messages"
-      echo running > "$M/tasks/$t/state"
-      echo $(( $(cat "$M/tasks/$t/run") + 1 )) > "$M/tasks/$t/run"
-      ok "$id" "$(task_json "$t")"
-      ;;
-    cancel_task)
-      t=$(jq -r .task_id <<<"$a")
-      [ -d "$M/tasks/$t" ] || { err "$id" not_found "no task $t"; return; }
-      [ "$(cat "$M/tasks/$t/state")" = running ] || { err "$id" wrong_state "task $t is not running"; return; }
-      echo finished > "$M/tasks/$t/state"
-      ok "$id" "$(jq -cn --arg t "$t" '{task_id:$t, cancelled:true}')"
-      ;;
-    destroy_instance)
-      inst=$(jq -r .instance <<<"$a")
-      root=$(root_of "$inst")
-      [ -d "$root" ] || { err "$id" not_found "no instance $inst"; return; }
-      rm -rf "$M/instances/$inst"
-      for t in "$M/tasks"/*; do
-        [ "$(cat "$t/instance" 2>/dev/null)" != "$inst" ] || rm -rf "$t"
-      done
-      ok "$id" "$(jq -cn --arg i "$inst" '{instance:$i, already:false}')"
-      ;;
-    *)
-      err "$id" invalid_argument "unknown tool $name"
-      ;;
-  esac
-}
-
-while IFS= read -r line; do
-  method=$(jq -r '.method // empty' <<<"$line" 2>/dev/null) || continue
-  id=$(jq -c '.id // null' <<<"$line")
-  case "$method" in
-    initialize)
-      reply "$id" '{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"isx-mock","version":"0"}}'
-      ;;
-    tools/call)
-      tool_call "$id" "$(jq -r .params.name <<<"$line")" "$(jq -c '.params.arguments // {}' <<<"$line")"
-      ;;
-  esac
-done
-MOCK
-chmod +x "$MOCK_SERVER"
 
 # --- fixtures -----------------------------------------------------------------
 
 # new_case <name>: a firstmate home, an origin repository, the coordinator's
-# project clone of it (with one local-only commit origin lacks), and the mock.
+# project clone of it (with one local-only commit origin lacks), and a running
+# fake bridge. The previous case's broker and bridge are stopped first.
 new_case() {
-  local dir="$TMP_ROOT/$1"
+  local dir="$TMP_ROOT/$1" waited=0
+  end_case
   CASE=$dir
   HOME_DIR="$dir/home"
   MOCK="$dir/mock"
+  BROKER_DIR="$dir/b"
   PROJECT="$HOME_DIR/projects/proj"
   mkdir -p "$HOME_DIR/data" "$HOME_DIR/projects" "$HOME_DIR/state" "$HOME_DIR/config" "$MOCK" "$dir/user-home"
   touch "$HOME_DIR/state/.last-watcher-beat"
@@ -203,15 +54,31 @@ EOF
   git -C "$PROJECT" config user.email fm@example.invalid
   git -C "$PROJECT" config user.name fm
   git -C "$PROJECT" commit -q --allow-empty -m "local-only base commit"
+  printf 'secret-%s\n' "$RANDOM$RANDOM" > "$dir/instance-secret"
+  FAKE_SECRET_FILE="$dir/instance-secret" FM_ISX_MOCK_REPO="$dir/origin.git" FM_ISX_MOCK_REPO_NAME=proj \
+    node "$FAKE" "$MOCK" >"$dir/bridge.log" 2>&1 &
+  BRIDGE_PID=$!
+  while [ ! -s "$MOCK/port" ]; do
+    [ "$waited" -lt 100 ] || fail "the fake isx bridge did not start: $(cat "$dir/bridge.log")"
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  BRIDGE_URL="http://127.0.0.1:$(cat "$MOCK/port")"
+}
+
+end_case() {
+  [ -n "${CASE:-}" ] || return 0
+  isx_env "$CLI" stop >/dev/null 2>&1 || true
+  kill "$BRIDGE_PID" 2>/dev/null || true
+  CASE=
 }
 
 isx_env() {
   env FM_ROOT_OVERRIDE='' FM_HOME="$HOME_DIR" HOME="$CASE/user-home" CLAUDE_CONFIG_DIR='' \
     FM_STATE_OVERRIDE="$HOME_DIR/state" FM_DATA_OVERRIDE="$HOME_DIR/data" \
     FM_PROJECTS_OVERRIDE="$HOME_DIR/projects" FM_CONFIG_OVERRIDE="$HOME_DIR/config" \
-    FM_SPAWN_NO_GUARD=1 FM_ISX_MCP_COMMAND="$MOCK_SERVER" FM_ISX_MOCK_DIR="$MOCK" \
-    FM_ISX_MOCK_REPO="$CASE/origin.git" FM_ISX_MOCK_REPO_NAME=proj \
-    FM_ISX_MCP_LOCK="$CASE/isx-mcp.lock" FM_ISX_MCP_NOT_FOUND_RETRIES=0 "$@"
+    FM_SPAWN_NO_GUARD=1 FM_ISX_MCP_URL="$BRIDGE_URL/mcp" FM_ISX_MCP_SECRET_FILE="$CASE/instance-secret" \
+    FM_ISX_BROKER_DIR="$BROKER_DIR" FM_ISX_BROKER_IDLE=60 FM_ISX_MCP_NOT_FOUND_RETRIES=0 "$@"
 }
 
 write_brief() {  # <id>
@@ -248,6 +115,19 @@ iroot() { printf '%s/instances/%s/root' "$MOCK" "$(meta "$1" isx_instance)"; }
 irepo() { printf '%s/home/agentuser/proj' "$(iroot "$1")"; }
 task_state() { printf '%s\n' "$2" > "$MOCK/tasks/$(meta "$1" isx_task_id)/state"; }
 calls() { grep -c "^$1 " "$MOCK/calls.log" 2>/dev/null || true; }
+initializes() { grep -c '^initialize ' "$MOCK/sessions.log" 2>/dev/null || true; }
+broker_pid() { cat "$BROKER_DIR/pid" 2>/dev/null || true; }
+
+# wait_for <tenths> <command...>: poll until the command succeeds.
+wait_for() {
+  local limit=$1 waited=0
+  shift
+  until "$@"; do
+    [ "$waited" -lt "$limit" ] || return 1
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+}
 
 # --- tests --------------------------------------------------------------------
 
@@ -433,10 +313,153 @@ test_teardown_refuses_unlanded_work_then_lands_local_only() {
   pass "isx teardown: refuses dirty, unlanded, or left-behind crew work, destroys the instance only after the imported branch landed"
 }
 
+# Status written inside a task's instance (the worker's side of the mirror).
+crew_status() {  # <id> <line>
+  printf '%s\n' "$2" >> "$(iroot "$1")$HOME_DIR/state/$1.status"
+}
+
+# The exec calls of one sync_all round, from the fake's event log.
+sync_round() {
+  : > "$MOCK/events.log"
+  lib 'fm_backend_isx_sync_all "$1" "$2"' "$HOME_DIR/state" "$HOME_DIR/data" || fail "sync_all failed"
+}
+exec_starts() { grep -c '^start [0-9]* exec ' "$MOCK/events.log" 2>/dev/null || true; }
+
+test_concurrent_tasks_share_one_session() {
+  local id out sessions starts_before_end ids="isx-par-a1 isx-par-b1 isx-par-c1"
+  new_case parallel
+  for id in $ids; do
+    out=$(spawn_isx "$id" --mode direct-PR --yolo off --harness claude) || fail "spawn $id failed: $out"
+  done
+  sync_round
+  for id in $ids; do crew_status "$id" "working [at=1]: $id busy"; done
+  printf '1\n' > "$MOCK/delay-exec"
+  printf '0\n' > "$HOME_DIR/state/.isx-sweep-stamp"
+  sessions=$(initializes)
+  sync_round
+  rm -f "$MOCK/delay-exec"
+  [ "$(exec_starts)" = 3 ] || fail "the sweep did not sync each task once: $(cat "$MOCK/events.log")"
+  starts_before_end=$(awk '$1 == "end" { exit } $1 == "start" && $3 == "exec" { n++ } END { print n + 0 }' "$MOCK/events.log")
+  [ "$starts_before_end" = 3 ] || fail "the three syncs did not overlap: $(cat "$MOCK/events.log")"
+  [ "$(initializes)" = "$sessions" ] || fail "concurrent calls opened another session"
+  for id in $ids; do
+    assert_contains "$(cat "$HOME_DIR/state/$id.status")" "$id busy" "task $id was not mirrored"
+  done
+  pass "isx broker: syncs of several tasks overlap on one shared session"
+}
+
+test_notifications_drive_the_mirror() {
+  local a=isx-note-a1 b=isx-note-b1 out tries=0 dir
+  new_case notify
+  out=$(spawn_isx "$a" --mode direct-PR --yolo off --harness claude) || fail "spawn failed: $out"
+  out=$(spawn_isx "$b" --mode direct-PR --yolo off --harness codex) || fail "spawn failed: $out"
+  dir=$BROKER_DIR
+  # Settle: the first rounds sync new tasks and the launch notifications.
+  sync_round
+  while [ "$(exec_starts)" != 0 ]; do
+    [ "$tries" -lt 20 ] || fail "the mirror never went quiet: $(cat "$MOCK/events.log")"
+    sleep 0.3
+    sync_round
+    tries=$((tries + 1))
+  done
+  crew_status "$a" "working [at=2]: a progress"
+  crew_status "$b" "working [at=2]: b progress"
+  sync_round
+  [ "$(exec_starts)" = 0 ] || fail "an unchanged task was synced: $(cat "$MOCK/events.log")"
+  crew_status "$a" "done [at=3]: a finished"
+  task_state "$a" finished
+  wait_for 50 test -e "$dir/changed/$(meta "$a" isx_task_id)" || fail "the turn end was not notified"
+  lib 'fm_backend_isx_wait_change "$1" 5' "$HOME_DIR/state" || fail "the watcher wait did not wake on the change"
+  sync_round
+  [ "$(exec_starts)" = 1 ] || fail "the change did not sync exactly one task: $(cat "$MOCK/events.log")"
+  grep -q "^start [0-9]* exec $(meta "$a" isx_instance)\$" "$MOCK/events.log" || fail "the synced task is not the changed one"
+  assert_contains "$(cat "$HOME_DIR/state/$a.status")" "a finished" "the changed task's status was not mirrored"
+  case "$(cat "$HOME_DIR/state/$b.status" 2>/dev/null)" in
+    *"b progress"*) fail "the unchanged task was mirrored without a change" ;;
+  esac
+  mkdir -p "$HOME_DIR/state/$b.inbox"
+  printf 'schema=fm-task-inbox.v1\nat=2026-01-01T00:00:00Z\n--\nplease rebase\n' > "$HOME_DIR/state/$b.inbox/001.msg"
+  sync_round
+  [ -f "$(iroot "$b")$HOME_DIR/state/$b.inbox/001.msg" ] || fail "a pending steer did not reach its instance"
+  assert_contains "$(cat "$HOME_DIR/state/$b.status")" "b progress" "the steered task's status was not mirrored"
+  crew_status "$a" "working [at=4]: a again"
+  crew_status "$b" "working [at=4]: b again"
+  rm -f "$HOME_DIR/state/$b.inbox/001.msg"
+  export FM_ISX_SWEEP_SECONDS=0
+  sync_round
+  unset FM_ISX_SWEEP_SECONDS
+  [ "$(exec_starts)" = 2 ] || fail "the backstop sweep did not sync every task: $(cat "$MOCK/events.log")"
+  pass "isx mirror: notifications, pending steers, and the backstop sweep decide which tasks sync"
+}
+
+test_broker_restart_replays_idempotently() {
+  local id=isx-restart-e1 out rc first second spawn_pid
+  new_case restart
+  out=$(isx_env "$CLI" call list_templates '{}') || fail "a first call failed: $out"
+  first=$(broker_pid)
+  [ -n "$first" ] || fail "no broker was started on demand"
+  kill -9 "$first"
+  out=$(isx_env "$CLI" call list_templates '{}') || fail "a call after the broker died failed: $out"
+  second=$(broker_pid)
+  [ -n "$second" ] && [ "$second" != "$first" ] || fail "no new broker was started after a crash"
+  [ "$(initializes)" = 2 ] || fail "the new broker did not take the session back exactly once"
+  # A broker that dies while delegate runs fails the spawn; the re-run replays.
+  printf '2\n' > "$MOCK/delay-delegate"
+  write_brief "$id"
+  isx_env "$SPAWN" "$id" "$PROJECT" --backend isx --mode direct-PR --yolo off --harness pi >"$CASE/spawn1.out" 2>&1 &
+  spawn_pid=$!
+  wait_for 200 grep -q ' delegate ' "$MOCK/events.log" || fail "the spawn never reached delegate: $(cat "$CASE/spawn1.out")"
+  kill -9 "$(broker_pid)"
+  rc=0
+  wait "$spawn_pid" || rc=$?
+  [ "$rc" -ne 0 ] || fail "a spawn whose broker died mid-delegate reported success"
+  rm -f "$MOCK/delay-delegate"
+  rc=0
+  out=$(isx_env "$SPAWN" "$id" "$PROJECT" --backend isx --mode direct-PR --yolo off --harness pi 2>&1) || rc=$?
+  expect_code 0 "$rc" "the re-run spawn should succeed"$'\n'"$out"
+  [ "$(find "$MOCK/instances" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" = 1 ] || fail "the replay made a second instance"
+  [ "$(find "$MOCK/tasks" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" = 1 ] || fail "the replay delegated a second task"
+  pass "isx broker: a crashed broker is restarted on demand and a retried spawn replays its instance and task"
+}
+
+test_session_loss_mid_call() {
+  local out rc sessions
+  new_case loss
+  out=$(isx_env "$CLI" call list_templates '{}') || fail "a first call failed: $out"
+  sessions=$(initializes)
+  printf '1\n' > "$MOCK/delay-list_templates"
+  isx_env "$CLI" call list_templates '{}' >"$CASE/safe.out" 2>"$CASE/safe.err" &
+  wait_for 50 grep -q ' list_templates ' "$MOCK/events.log" || fail "the call never reached the server"
+  curl -fsS -X POST "$BRIDGE_URL/control/end-session" >/dev/null || fail "could not end the fake session"
+  rc=0
+  wait "$!" || rc=$?
+  expect_code 0 "$rc" "a read-only call should survive a session lost under it"$'\n'"$(cat "$CASE/safe.err")"
+  assert_contains "$(cat "$CASE/safe.out")" '"crew-tpl"' "the retried call did not answer"
+  [ "$(initializes)" = $((sessions + 1)) ] || fail "the lost session was not taken back exactly once"
+  rm -f "$MOCK/delay-list_templates"
+  printf '1\n' > "$MOCK/delay-exec"
+  isx_env "$CLI" call exec '{"instance":"none","command":"true"}' >"$CASE/exec.out" 2>"$CASE/exec.err" &
+  wait_for 50 grep -q ' exec ' "$MOCK/events.log" || fail "the exec never reached the server"
+  curl -fsS -X POST "$BRIDGE_URL/control/end-session" >/dev/null || fail "could not end the fake session"
+  rc=0
+  wait "$!" || rc=$?
+  expect_code 4 "$rc" "an exec lost with its session must not be sent twice"
+  assert_contains "$(cat "$CASE/exec.err")" "may have run" "the lost exec did not say it may have run"
+  [ "$(grep -c '^start [0-9]* exec ' "$MOCK/events.log")" = 1 ] || fail "the lost exec was sent again"
+  rm -f "$MOCK/delay-exec"
+  out=$(isx_env "$CLI" call list_templates '{}') || fail "the next call after a lost session failed: $out"
+  pass "isx broker: a lost session is taken back, a read-only call is retried, and an exec is never sent twice"
+}
+
 fm_test_run \
   test_spawn_creates_instance_and_delegates_the_brief \
   test_spawn_replays_after_restart \
   test_refusals \
   test_liveness_status_mirror_and_cancel \
   test_steer_rides_the_instance_inbox \
-  test_teardown_refuses_unlanded_work_then_lands_local_only
+  test_teardown_refuses_unlanded_work_then_lands_local_only \
+  test_concurrent_tasks_share_one_session \
+  test_notifications_drive_the_mirror \
+  test_broker_restart_replays_idempotently \
+  test_session_loss_mid_call
+end_case

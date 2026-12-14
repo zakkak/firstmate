@@ -4,8 +4,9 @@
 # Firstmate runs inside an isx coordinator instance and every ship or scout is
 # a separate isx crew instance whose agent isx itself runs headless
 # (`delegate`). There is no terminal and no local worktree: every primitive is
-# one bin/fm-isx-mcp.sh tool call, and docs/isx-backend.md owns setup, the
-# delivery paths, and the active limits.
+# one bin/fm-isx-mcp.sh tool call over the coordinator's shared isx session,
+# and docs/isx-backend.md owns setup, the delivery paths, and the active
+# limits.
 #
 # Target string shape: `<instance>:<isx task id>`, recorded as window= beside
 # isx_instance= and isx_task_id=. A task's worktree= is
@@ -25,13 +26,15 @@
 #
 # Status mirror (fm_backend_isx_sync): the worker appends to the same absolute
 # status, inbox, and report paths inside its instance that the brief names on
-# the coordinator. bin/fm-watch.sh runs one sync per isx task each cycle: one
-# exec copies undelivered inbox records in, returns the status bytes appended
-# since the recorded offset (state/<id>.isx-status-offset), the report when its
-# checksum changed (state/<id>.isx-report-sum), and the records the worker has
-# moved to handled/, which are then acknowledged here by the same move. A
-# crash between the status append and the offset write can repeat lines on the
-# next sync; it never loses one.
+# the coordinator. One sync is one exec that copies undelivered inbox records
+# in, returns the status bytes appended since the recorded offset
+# (state/<id>.isx-status-offset), the report when its checksum changed
+# (state/<id>.isx-report-sum), and the records the worker has moved to
+# handled/, which are then acknowledged here by the same move. A crash
+# between the status append and the offset write can repeat lines on the next
+# sync; it never loses one. bin/fm-watch.sh calls fm_backend_isx_sync_all each
+# cycle, which syncs only the tasks that changed (fm_backend_isx_due), several
+# at once, and fm_backend_isx_wait_change in place of its blind sleep.
 #
 # Config (gitignored config/ of the active home): isx-templates, whose format
 # docs/configuration.md "isx templates" owns.
@@ -51,17 +54,18 @@ fm_backend_isx_state_dir() {
 }
 
 fm_backend_isx_tool_check() {
-  command -v jq >/dev/null 2>&1 || { echo "error: backend=isx selected but 'jq' is not installed" >&2; return 1; }
-  command -v git >/dev/null 2>&1 || { echo "error: backend=isx selected but 'git' is not installed" >&2; return 1; }
-  if [ -z "${FM_ISX_MCP_COMMAND:-}" ]; then
-    command -v curl >/dev/null 2>&1 || { echo "error: backend=isx selected but 'curl' is not installed" >&2; return 1; }
-  fi
+  local tool
+  for tool in node jq git; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "error: backend=isx selected but '$tool' is not installed" >&2; return 1; }
+  done
 }
 
-# fm_backend_isx_mcp <tool> [<arguments-json>]: one tool call; exit status and
-# output are bin/fm-isx-mcp.sh's (0 answer, 3 refusal, 4 unreachable).
+# fm_backend_isx_mcp <tool> [<arguments-json>]: one tool call over the
+# coordinator's shared isx session; exit status and output are
+# bin/fm-isx-mcp.sh's (0 answer, 3 refusal, 4 unreachable or lost). The
+# arguments travel on stdin, so a large body never meets an argv limit.
 fm_backend_isx_mcp() {
-  "$FM_BACKEND_ISX_HELPER" call "$@"
+  printf '%s' "${2:-"{}"}" | "$FM_BACKEND_ISX_HELPER" call "$1" -
 }
 
 fm_backend_isx_b64d() {
@@ -193,7 +197,7 @@ fm_backend_isx_template_ready() {  # <template> <agent>
 
 fm_backend_isx_exec() {  # <instance> <cwd> <script> <env-json> [stdin]
   local args
-  args=$(jq -nc --arg i "$1" --arg d "$2" --arg c "$3" --argjson e "$4" --arg s "${5-}" \
+  args=$(printf '%s' "${5-}" | jq -nc --arg i "$1" --arg d "$2" --arg c "$3" --argjson e "$4" --rawfile s /dev/stdin \
     '{instance:$i, command:$c, env:$e, max_output_bytes:262144, timeout_seconds:300}
      + (if $d == "" then {} else {cwd:$d} end) + (if $s == "" then {} else {stdin:$s} end)') || return 1
   fm_backend_isx_mcp exec "$args"
@@ -260,7 +264,7 @@ fm_backend_isx_sync_script() {
 set -u
 ib=$FM_ISX_INBOX
 mkdir -p "$ib/handled" 2>/dev/null || true
-while IFS=' ' read -r name b64; do
+while IFS=' ' read -r name b64 || [ -n "${name:-}" ]; do
   case "$name" in ''|.*|*/*) continue ;; esac
   if [ ! -e "$ib/$name" ] && [ ! -e "$ib/handled/$name" ]; then
     if printf '%s' "$b64" | { base64 -d 2>/dev/null || base64 -D; } > "$ib/.$name.tmp"; then
@@ -658,6 +662,9 @@ fm_backend_isx_sync() {
   if out=$(fm_backend_isx_exec "$instance" "$dir" "$(fm_backend_isx_sync_script)" "$env" "$stdin") \
     && out=$(fm_backend_isx_exec_stdout "$out" "status mirror"); then
     fm_backend_isx_sync_apply "$state" "$data" "$id" "$out" || rc=1
+    # A completed round records its offset even before the worker writes a
+    # status line, so the task no longer reads as never synced.
+    [ "$rc" != 0 ] || [ -e "$state/$id.isx-status-offset" ] || printf '%s\n' "$off" > "$state/$id.isx-status-offset"
   else
     rc=1
   fi
@@ -705,16 +712,125 @@ $4
 EOF
 }
 
-# fm_backend_isx_sync_all <state-dir> <data-dir>: one mirror round for every
-# isx task record; bin/fm-watch.sh calls it once per cycle.
-fm_backend_isx_sync_all() {
-  local state=$1 data=$2 meta id
-  for meta in "$state"/*.meta; do
+# --- change-driven mirroring --------------------------------------------------
+# The broker (bin/fm-isx-broker.mjs) writes <broker dir>/changed/<isx task id>
+# for every isx/task_changed notification, and changed/.all with the epoch
+# second of every new session, since notifications to an ended session are
+# lost. A task is due for a sync when its marker exists, when it has never
+# been synced, when a steering record waits in its inbox, or when this home's
+# last full sweep (state/.isx-sweep-stamp, an epoch second) is older than
+# changed/.all or than FM_ISX_SWEEP_SECONDS (default 300), the backstop for a
+# missed notification. Markers of other homes' tasks are never touched.
+
+fm_backend_isx_broker_dir() {
+  "$FM_BACKEND_ISX_HELPER" dir 2>/dev/null
+}
+
+# fm_backend_isx_task_ids <state-dir>: "<firstmate id> <isx task id>" lines.
+fm_backend_isx_task_ids() {
+  local meta task
+  for meta in "$1"/*.meta; do
     [ -f "$meta" ] || continue
     [ "$(fm_meta_get "$meta" backend)" = isx ] || continue
-    id=${meta##*/}
-    fm_backend_isx_sync "$state" "$data" "${id%.meta}" || true
+    task=$(fm_meta_get "$meta" isx_task_id)
+    case "$task" in ''|*[!A-Za-z0-9_-]*) continue ;; esac
+    meta=${meta##*/}
+    printf '%s %s\n' "${meta%.meta}" "$task"
   done
+}
+
+# 0 when this home's full sweep is due (header above); prints nothing.
+fm_backend_isx_sweep_due() {  # <state-dir> <broker-dir>
+  local stamp all now
+  stamp=$(cat "$1/.isx-sweep-stamp" 2>/dev/null || true)
+  case "$stamp" in ''|*[!0-9]*) return 0 ;; esac
+  all=$(cat "$2/changed/.all" 2>/dev/null || true)
+  case "$all" in ''|*[!0-9]*) ;; *) [ "$all" -lt "$stamp" ] || return 0 ;; esac
+  now=$(date +%s)
+  [ $((now - stamp)) -lt "${FM_ISX_SWEEP_SECONDS:-300}" ] || return 0
+  return 1
+}
+
+# fm_backend_isx_due <state-dir> <firstmate-id> <isx-task-id> <broker-dir>
+fm_backend_isx_due() {
+  local f
+  [ -e "$4/changed/$3" ] && return 0
+  [ -e "$1/$2.isx-status-offset" ] || return 0
+  for f in "$1/$2.inbox"/*.msg; do
+    [ -f "$f" ] && return 0
+  done
+  return 1
+}
+
+# fm_backend_isx_wait_change <state-dir> <timeout-seconds>: return 0 as soon
+# as an isx task of this home is due for a sync, or 1 after the timeout; the
+# watcher's wait between cycles. Starts the broker when it is down, so its
+# notifications flow.
+fm_backend_isx_wait_change() {
+  local state=$1 limit=$2 dir pairs waited=0 id task
+  pairs=$(fm_backend_isx_task_ids "$state")
+  if [ -z "$pairs" ] || ! dir=$(fm_backend_isx_broker_dir); then
+    sleep "$limit"
+    return 1
+  fi
+  "$FM_BACKEND_ISX_HELPER" ensure >/dev/null 2>&1 || true
+  while [ "$waited" -lt "$limit" ]; do
+    fm_backend_isx_sweep_due "$state" "$dir" && return 0
+    while IFS=' ' read -r id task; do
+      [ -n "$task" ] || continue
+      [ ! -e "$dir/changed/$task" ] || return 0
+    done <<EOF
+$pairs
+EOF
+    sleep 1
+    waited=$((waited + 1))
+  done
+  return 1
+}
+
+# fm_backend_isx_sync_all <state-dir> <data-dir>: one mirror round for every
+# isx task of this home that is due (header above), up to
+# FM_ISX_SYNC_PARALLEL (default 8) at a time; bin/fm-watch.sh calls it once
+# per cycle. A marker is consumed before its sync starts, so a notification
+# that arrives during the sync makes the task due again, and a failed sync
+# marks its task again so the next cycle retries it.
+fm_backend_isx_sync_all() {
+  local state=$1 data=$2 dir pairs sweep=0 id task max pids=() n
+  pairs=$(fm_backend_isx_task_ids "$state")
+  [ -n "$pairs" ] || return 0
+  dir=$(fm_backend_isx_broker_dir) || return 1
+  "$FM_BACKEND_ISX_HELPER" ensure >/dev/null 2>&1 || true
+  if fm_backend_isx_sweep_due "$state" "$dir"; then
+    sweep=1
+    date +%s > "$state/.isx-sweep-stamp.tmp" && mv -f "$state/.isx-sweep-stamp.tmp" "$state/.isx-sweep-stamp"
+  fi
+  max=${FM_ISX_SYNC_PARALLEL:-8}
+  case "$max" in ''|*[!0-9]*|0) max=8 ;; esac
+  while IFS=' ' read -r id task; do
+    [ -n "$task" ] || continue
+    [ "$sweep" = 1 ] || fm_backend_isx_due "$state" "$id" "$task" "$dir" || continue
+    rm -f "$dir/changed/$task"
+    if [ "${#pids[@]}" -ge "$max" ]; then
+      wait "${pids[0]}" 2>/dev/null || true
+      pids=("${pids[@]:1}")
+    fi
+    { fm_backend_isx_sync "$state" "$data" "$id" || : > "$dir/changed/$task"; } &
+    pids+=("$!")
+  done <<EOF
+$pairs
+EOF
+  for n in ${pids[@]+"${pids[@]}"}; do
+    wait "$n" 2>/dev/null || true
+  done
+  return 0
+}
+
+# fm_backend_isx_forget <isx-task-id>: drop the task's change marker at cleanup.
+fm_backend_isx_forget() {
+  local dir
+  case "$1" in ''|*[!A-Za-z0-9_-]*) return 0 ;; esac
+  dir=$(fm_backend_isx_broker_dir) || return 0
+  rm -f "$dir/changed/$1"
 }
 
 # --- landing ------------------------------------------------------------------

@@ -3957,7 +3957,9 @@ EOF
 # `blocked` wakes the supervisor sub-second instead of after the stale-pane
 # wedge timer. For every other home - no push-capable window, backend not
 # capable, or the event path proven unreliable this process - it sleeps POLL,
-# byte-for-byte today's behavior. The poll loop above still runs every cycle, so
+# byte-for-byte today's behavior, except that a home with isx tasks returns
+# early once the isx broker marks a crew task changed (fm_backend_isx_wait_change
+# in bin/backends/isx.sh). The poll loop above still runs every cycle, so
 # this only ever SHORTENS latency; it can never drop an escalation (the poll
 # loop is the permanent fail-closed backstop). This preserves the single live
 # supervision cycle: the reader is a short-lived subprocess of THIS watcher, not
@@ -3996,7 +3998,13 @@ event_wait_or_sleep() {
   fi
 
   if [ "${#windows[@]}" -eq 0 ]; then
-    sleep "$POLL"
+    # An isx home wakes early when a crew task changes (the isx broker's
+    # notifications); every other home sleeps the whole POLL.
+    if [ "${WATCH_ISX:-0}" = 1 ]; then
+      fm_backend_isx_wait_change "$STATE" "$POLL" 2>/dev/null || true
+    else
+      sleep "$POLL"
+    fi
     return
   fi
 
@@ -4807,10 +4815,12 @@ EOF
     fi
   fi
 
-  # isx crew (docs/isx-backend.md): mirror each crew instance's status lines,
-  # report, and inbox acknowledgements into this home before the status scan
-  # below reads them. A home with no isx task pays one grep.
+  # isx crew (docs/isx-backend.md): mirror the status lines, report, and inbox
+  # acknowledgements of each crew instance that changed into this home before
+  # the status scan below reads them. A home with no isx task pays one grep.
+  WATCH_ISX=0
   if grep -qx 'backend=isx' "$STATE"/*.meta 2>/dev/null && fm_backend_source isx; then
+    WATCH_ISX=1
     fm_backend_isx_sync_all "$STATE" "$DATA" 2>/dev/null || true
     watcher_checkpoint
   fi
@@ -5326,7 +5336,7 @@ EOF
   fi
 
   # Terminal wait: a bounded native-event wait for push-capable homes (herdr, rex),
-  # else the blind poll sleep. See event_wait_or_sleep.
+  # an isx change wait, else the blind poll sleep. See event_wait_or_sleep.
   watcher_checkpoint
   event_wait_or_sleep
 done

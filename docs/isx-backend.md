@@ -2,7 +2,7 @@
 
 isx is an experimental backend in which Firstmate runs inside an [incus-spawn](https://isx.run) (isx) coordinator instance and every ship or scout task is a separate isx instance with a delegated headless agent.
 Firstmate drives isx only through the coordinator's `isx mcp` tools, so nothing is typed into a terminal and no task worktree exists on the coordinator.
-[`bin/fm-isx-mcp.sh`](../bin/fm-isx-mcp.sh) owns the MCP transport; [`bin/backends/isx.sh`](../bin/backends/isx.sh) owns the backend primitives built on it.
+[`bin/fm-isx-broker.mjs`](../bin/fm-isx-broker.mjs) owns the shared MCP session, [`bin/fm-isx-mcp.sh`](../bin/fm-isx-mcp.sh) owns the call CLI and the broker's start and stop, and [`bin/backends/isx.sh`](../bin/backends/isx.sh) owns the backend primitives built on them.
 [`configuration.md`](configuration.md#runtime-backend-configbackend--fm_backend) owns shared selection and metadata semantics.
 
 ## Setup
@@ -19,11 +19,21 @@ The coordinator follows isx's own ["A coordinator in an instance"](https://githu
 4. Branch the coordinator with `isx branch <name> --from <coordinator template>`, or `isx branch --mcp-client` for a template that is not a coordinator by default.
 
 Install Firstmate in the coordinator as usual; its home and project clones live there.
-The adapter needs `curl` and `jq` in the coordinator, and reads the coordinator's rotating instance secret from `/run/isx/instance-secret` on every call.
+The adapter needs `node` and `jq` in the coordinator, and reads the coordinator's rotating instance secret from `/run/isx/instance-secret` on every request.
 
-isx allows each instance one MCP connection at a time, and a new connection ends the previous one with every call still running on it.
-Firstmate opens a short connection per call and serializes its own calls on one lock, so the coordinator's own agent must not use its `mcp__isx__*` tools while Firstmate supervises isx work.
-Deny those tools in the coordinator agent's settings (for Claude Code, a `permissions.deny` entry `mcp__isx`) or remove the `isx` MCP server from that agent.
+### The shared session
+
+isx serves one MCP session per coordinator instance, and a new `initialize` from the instance ends the previous session together with every call still running on it.
+One session carries any number of concurrent calls, so Firstmate keeps a single broker process per coordinator that holds the session, and every isx call from every Firstmate home in the instance rides it concurrently.
+The broker starts on the first call and whenever the watcher finds it down, under a start lock so concurrent callers start one; it stops after 30 idle minutes, and `bin/fm-isx-mcp.sh stop` stops it, signaling only the process its own directory records.
+After a lost session or a broker crash the next call initializes again, which takes the coordinator's instances back.
+A call whose answer was lost with its session is sent again only when it cannot act twice: a read-only or idempotent tool, or one carrying an idempotency key, as every spawn's `create_instance` and `delegate` do.
+Any other lost call, such as an `exec`, fails saying it may have run, and its caller retries at its own level; a retried spawn replays its instance and task instead of duplicating them.
+
+The coordinator's own agent cannot share that session.
+isx registers its `isx` MCP server in the agent's own configuration and restores that entry on every coordinator start, and the agent's client initializes the server when it starts, which ends Firstmate's session; denying the agent's `mcp__isx__*` tools does not stop that connection.
+While Firstmate supervises isx work, disable the agent's `isx` server for the coordinator project instead (in Claude Code, from `/mcp`).
+If it still connects, the broker takes the session back at most twice a minute, and calls lost in between fail as described above.
 
 Select isx with local `config/backend` containing `isx`, `FM_BACKEND=isx` for one launch, or `--backend isx` for one task.
 isx is explicit-only and is never auto-detected.
@@ -56,7 +66,9 @@ A `local-only` ship starts from the coordinator's exact landing-branch commit, c
 ## Status, steering, and reports
 
 The task's status file, steering inbox, and task data directory exist at the same absolute paths inside the crew instance.
-On every watcher cycle Firstmate runs one `exec` per isx task that pushes new steering records into the instance, mirrors the worker's acknowledgements back, appends newly completed status lines to the coordinator's `state/<id>.status`, and copies a changed `data/<id>/report.md`.
+A mirror round is one `exec` that pushes new steering records into the instance, mirrors the worker's acknowledgements back, appends newly completed status lines to the coordinator's `state/<id>.status`, and copies a changed `data/<id>/report.md`.
+The broker subscribes to isx's `isx/task_changed` notifications, so a task is mirrored only when it changed: on a notification such as a turn ending, while a steering record waits in its inbox, on its first round, and in a full sweep every 300 seconds (`FM_ISX_SWEEP_SECONDS`) or after a new session, which covers a missed notification.
+The watcher wakes as soon as a task changes rather than at the end of its polling interval, and runs the due rounds concurrently, up to 8 at a time (`FM_ISX_SYNC_PARALLEL`).
 Byte offsets and a report checksum in `state/<id>.isx-status-offset` and `state/<id>.isx-report-sum` keep the mirror exact across restarts; teardown runs one more round before its report gate.
 The watcher, `bin/fm-crew-state.sh`, and `bin/fm-send.sh` therefore read and write the same records as for a local task.
 
@@ -86,12 +98,15 @@ Cleanup cancels the delegated task, proves the work landed again, and then destr
 - No secondmates, no `relaunch`, and no `exit`: the agent's lifecycle belongs to isx, so `bin/fm-control.sh` refuses those verbs.
 - No no-mistakes pipeline inside crew instances.
 - Raw launch commands, worker account pins, `config/claude-permission-mode`, `config/codex-approval-mode`, `config/launch-env-allowlist`, and `config/crew-exclude-tools` are refused, because the crew template owns the agent's account, environment, and full-access mode.
-- The mirror moves at most 64 KiB of status per task per watcher cycle, does not mirror a report over 180000 bytes, and may repeat one status line after a crash between appending it and recording the new offset.
-- Every Firstmate isx call holds the coordinator's single MCP connection, so isx work is serialized and one slow call delays the next.
+- The mirror moves at most 64 KiB of status per task per round, does not mirror a report over 180000 bytes, and may repeat one status line after a crash between appending it and recording the new offset.
+- A status line a worker writes while its turn keeps running reaches the coordinator at the next full sweep, up to 300 seconds later; one written before the turn ends arrives with that turn's notification.
+- A home that also has push-capable workers, such as Herdr panes, waits on those events and picks up isx changes at its next polling cycle.
+- The coordinator's own agent must keep its `isx` MCP server disabled, as [The shared session](#the-shared-session) explains.
+- A `local-only` base carried as a bundle must fit isx's 4 MiB request limit.
 - A `local-only` landing needs the coordinator's project clone to hold every commit the worker's branch builds on; a branch based on commits the coordinator lacks is refused.
-- isx's own limits in `mcp.yaml`, such as `max-instances` and `max-concurrent-tasks`, bound how many tasks can run at once.
+- isx's own limits in `mcp.yaml` bound how many tasks run at once: `max-instances` caps crew instances and `max-concurrent-tasks` caps delegated agents, and raising them is the host operator's decision.
 
 ## Regression entry points
 
-- [`tests/fm-backend-isx.test.sh`](../tests/fm-backend-isx.test.sh) covers spawn, idempotent replay after a failed or lost spawn, the refusals, liveness, status and report mirroring, steering, interrupt, and teardown refusal before a local-only landing.
+- [`tests/fm-backend-isx.test.sh`](../tests/fm-backend-isx.test.sh) runs the real broker against [`tests/isx-fake-bridge.mjs`](../tests/isx-fake-bridge.mjs), a fake of the isx proxy's MCP bridge, and covers spawn, idempotent replay after a failed or lost spawn and after a broker crash, the refusals, liveness, status and report mirroring, steering, interrupt, teardown refusal before a local-only landing, overlapping calls from several tasks on one session, notification-driven mirroring, and a session lost mid-call.
 - [`verification/runtime-backends.md`](verification/runtime-backends.md#isx) records the verification status.

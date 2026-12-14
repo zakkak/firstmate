@@ -971,7 +971,7 @@ test_backend_capability_table_matches_prior_name_lists() {
       hc) tools='hc jq treehouse' ;;
       orca) tools='orca' ;;
       t3code) tools='node treehouse' ;;
-      isx) tools='curl jq' ;;
+      isx) tools='node jq' ;;
       *) fail "no prior required-tools set for known backend $backend" ;;
     esac
     got=$(fm_backend_capability "$backend" keys) || fail "fm_backend_capability refused $backend keys"

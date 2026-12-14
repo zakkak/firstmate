@@ -621,7 +621,7 @@ fm_backend_capability() {  # <backend> <cap>
       cap_visible_capture=no cap_push=no cap_keys='Escape Enter C-c'
       cap_state_verified=no cap_exit=no cap_relaunch=no
       cap_secondmate=no cap_remote_secondmate=no cap_supervisor=no
-      cap_required_tools='curl jq'
+      cap_required_tools='node jq'
       ;;
     *)
       echo "error: backend '$backend' has no capability answers (known: $FM_BACKEND_KNOWN)" >&2
@@ -703,9 +703,9 @@ fm_backend_capable() {  # <backend> <cap> [word]
 #     terminal, so it drops both treehouse and any other backend's session CLI;
 #   - node for t3code, whose adapter speaks MCP to the T3 server through
 #     bin/fm-t3-mcp.mjs;
-#   - curl and jq for isx, whose adapter speaks MCP to the isx proxy through
-#     bin/fm-isx-mcp.sh; its crew instances hold the work, so it needs no
-#     treehouse.
+#   - node and jq for isx, whose adapter speaks MCP to the isx proxy through
+#     the bin/fm-isx-broker.mjs session broker; its crew instances hold the
+#     work, so it needs no treehouse.
 # Prints a single space-separated line and returns 0 for a known backend; an
 # unknown backend is refused there, printing nothing on stdout and returning 1.
 fm_backend_required_tools() {  # <backend>
