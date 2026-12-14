@@ -614,8 +614,9 @@ For spawn-capable adapters, the runtime session-provider backend controls where 
 | `t3code` | Experimental; no dedicated real-backend CI lane | [`docs/t3code-backend.md`](t3code-backend.md) |
 | `tern` | Experimental; no dedicated real-backend CI lane | [`docs/tern-backend.md`](tern-backend.md) |
 | `hc` | Experimental; the `tests-hc` lane runs the hc family against the pinned build | [`docs/hc-backend.md`](hc-backend.md) |
+| `isx` | Experimental; no dedicated real-backend CI lane | [`docs/isx-backend.md`](isx-backend.md) |
 
-Treehouse remains the worktree provider for tmux, herdr, zellij, cmux, paseo, rex, t3code, tern, and hc, since herdr, zellij, cmux, paseo, rex, t3code, tern, and hc are session providers only; Orca provides both the task worktree and terminal endpoint.
+Treehouse remains the worktree provider for tmux, herdr, zellij, cmux, paseo, rex, t3code, tern, and hc, since herdr, zellij, cmux, paseo, rex, t3code, tern, and hc are session providers only; Orca provides both the task worktree and terminal endpoint, and isx provides each task's own instance, whose clone is the task worktree.
 
 ### Backend selection order
 
@@ -635,13 +636,14 @@ See [`docs/cmux-backend.md`](cmux-backend.md#runtime-detection) for why cmux can
 
 Auto-detected Herdr and Rex stay silent like tmux, while auto-detected cmux prints a stderr notice naming `config/backend` and `--backend tmux` because cmux remains experimental.
 For hc notices, missing-piece handling, and detection metadata, see [Runtime auto-detection](hc-backend.md#runtime-auto-detection).
-T3 Code, Zellij, Orca, Paseo, and tern are never auto-detected; select them by putting the name in a local `config/backend` file, by exporting `FM_BACKEND=<name>`, or by telling the first mate in chat.
+T3 Code, Zellij, Orca, Paseo, tern, and isx are never auto-detected; select them by putting the name in a local `config/backend` file, by exporting `FM_BACKEND=<name>`, or by telling the first mate in chat.
 Paseo and tern stay explicit-only because their runtime markers leak into every descendant process, so they cannot stand for a selection (see [`docs/paseo-backend.md`](paseo-backend.md#selection-is-explicit) and [`docs/tern-backend.md`](tern-backend.md#selection-is-explicit)); bare `HC_TERMINAL_*` markers leak the same way, so hc detection requires the Herdr app's own signal.
 
 ### Accepted backends and secondmate limits
 
-Any value other than `tmux`, `herdr`, `zellij`, `orca`, `cmux`, `paseo`, `rex`, `t3code`, `tern`, or `hc` is rejected until another adapter is implemented and verified.
-`fm-spawn.sh` accepts `tmux`, `herdr`, `zellij`, `orca`, `cmux`, `paseo`, `rex`, `t3code`, `tern`, and `hc` for ship and scout tasks; `backend=orca`, `backend=cmux`, `backend=paseo`, `backend=tern`, and `backend=hc` all still refuse `--secondmate` until secondmate launch semantics are designed for each, while `backend=t3code` supports secondmates and runs only the `claude` and `codex` harnesses.
+Any value other than `tmux`, `herdr`, `zellij`, `orca`, `cmux`, `paseo`, `rex`, `t3code`, `tern`, `hc`, or `isx` is rejected until another adapter is implemented and verified.
+`fm-spawn.sh` accepts `tmux`, `herdr`, `zellij`, `orca`, `cmux`, `paseo`, `rex`, `t3code`, `tern`, `hc`, and `isx` for ship and scout tasks; `backend=orca`, `backend=cmux`, `backend=paseo`, `backend=tern`, `backend=hc`, and `backend=isx` all still refuse `--secondmate` until secondmate launch semantics are designed for each, while `backend=t3code` supports secondmates and runs only the `claude` and `codex` harnesses.
+`backend=isx` runs only the `claude`, `codex`, `pi`, `opencode`, and `agy` harnesses and ships only `direct-PR` or `local-only` work (see [`docs/isx-backend.md`](isx-backend.md#delivery-and-landing)).
 
 `codex-app` is not an accepted runtime backend yet; [`docs/codex-app-backend.md`](codex-app-backend.md) owns the Codex App boundary.
 
@@ -665,6 +667,7 @@ The compatibility helper `fm_backend_agent_alive` continues to collapse those de
 - A rex spawn additionally gates both the `rex` CLI and the running Rex server at API revision 5 or newer and requires `jq` (see [`docs/rex-backend.md`](rex-backend.md) "Setup"), refusing loudly on a missing CLI, an older API revision, or a server that cannot be reached or started.
 - A tern spawn requires `tern` and `jq`, refusing loudly when either is missing (see [`docs/tern-backend.md`](tern-backend.md) "Setup"); bootstrap reports a missing `tern` as `MISSING_MANUAL` with `https://stencil.so/tern`.
 - For hc spawn prerequisites, binary resolution, and compatibility gates, see [`docs/hc-backend.md`](hc-backend.md#setup).
+- An isx spawn requires `curl` and `jq` and a coordinator `isx mcp` server whose approved templates include the configured crew template with the task's agent (see [`docs/isx-backend.md`](isx-backend.md#setup)), refusing on an unreachable server or an unapproved, unbuilt, or unsuitable template.
 
 A backend spawn refusal from a missing dependency, version gate, or unauthenticated socket is terminal for that selected backend; firstmate surfaces it as a blocker instead of silently retrying another backend.
 
@@ -687,6 +690,7 @@ Task meta records `backend=` only for a non-default backend; an absent `backend=
 
 - A tern task additionally records `tern_session_id=`, `tern_tab_id=`, and `tern_block_id=`.
 - For hc endpoint fields and automatic-selection provenance, see [Task shape and metadata](hc-backend.md#task-shape-and-metadata).
+- An isx task additionally records `isx_instance=`, `isx_task_id=`, and `isx_template=`, with `window=<instance>:<task id>` as routing target and `worktree=isx:<instance>:<directory>` naming the crew instance rather than a local path (see [`docs/isx-backend.md`](isx-backend.md#task-shape-and-metadata)).
 
 ### Task selectors
 
@@ -726,6 +730,11 @@ The local `config/rex-status-marks` file opts a home in to Rex attention marks: 
 [Attention marks](rex-backend.md#attention-marks) owns the status mapping and its limits.
 The local `config/rex-claude-resume` file opts a home in to Claude session resume on a Rex relaunch: `on` records each Rex Claude worker's session id and relaunches it with `claude --resume`, and `off` (the default when absent) keeps the fresh-session relaunch; [Active limits](rex-backend.md#active-limits) owns the behavior.
 The local `config/rex-tint` file opts in to a subtle background tint on waiting and failed workers: `off` (the default when absent), `subtle`, or `subtle-light`; [State tint](rex-backend.md#state-tint) owns its behavior and caveats.
+
+### isx crew templates
+
+The local `config/isx-templates` file names the isx template, and optionally the project directory inside it, that each project's crew instances are created from, with a `*` row as the home default; every isx spawn requires it.
+[Crew templates](isx-backend.md#crew-templates-configisx-templates) owns its format and refusals.
 
 ### OSC 7501 worker status reporting
 

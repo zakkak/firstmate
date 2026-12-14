@@ -55,7 +55,7 @@
 # `backend=tmux` for a default-backend task, so existing and newly spawned
 # default-path metas stay byte-identical. Only a task spawned on a non-tmux
 # spawn-capable backend, currently herdr, zellij, orca, cmux, paseo, rex, or
-# t3code, tern, or hc, carries an explicit `backend=` line.
+# t3code, tern, hc, or isx, carries an explicit `backend=` line.
 #
 # Event-source framing (herdr-addendum "Events as the core abstraction"): a
 # backend's supervision surface is conceptually an EVENT SOURCE - it produces
@@ -100,8 +100,11 @@ FM_BACKEND_CONFIG_DIR="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 # codex-app remains deliberately absent; see docs/codex-app-backend.md.
 # hc is EXPERIMENTAL and spawn-capable, session-provider-only like tmux
 # (docs/hc-backend.md).
-FM_BACKEND_KNOWN="tmux herdr zellij orca cmux paseo rex t3code tern hc"
-FM_BACKEND_SPAWN="tmux herdr zellij orca cmux paseo rex t3code tern hc"
+# isx is EXPERIMENTAL, spawn-capable for ships and scouts, and EXPLICIT-ONLY:
+# each task is an incus-spawn crew instance whose agent isx delegates over
+# MCP, with no terminal and no local worktree (docs/isx-backend.md).
+FM_BACKEND_KNOWN="tmux herdr zellij orca cmux paseo rex t3code tern hc isx"
+FM_BACKEND_SPAWN="tmux herdr zellij orca cmux paseo rex t3code tern hc isx"
 
 # fm_backend_list_contains: whitespace-delimited membership without relying on
 # shell word splitting. fm-backend.sh is normally sourced by bash scripts, but
@@ -614,6 +617,12 @@ fm_backend_capability() {  # <backend> <cap>
       cap_secondmate=no cap_remote_secondmate=no cap_supervisor=no
       cap_required_tools='hc jq treehouse'
       ;;
+    isx)
+      cap_visible_capture=no cap_push=no cap_keys='Escape Enter C-c'
+      cap_state_verified=no cap_exit=no cap_relaunch=no
+      cap_secondmate=no cap_remote_secondmate=no cap_supervisor=no
+      cap_required_tools='curl jq'
+      ;;
     *)
       echo "error: backend '$backend' has no capability answers (known: $FM_BACKEND_KNOWN)" >&2
       return 1
@@ -693,7 +702,10 @@ fm_backend_capable() {  # <backend> <cap> [word]
 #     (tmux, herdr, zellij, cmux, paseo, rex, t3code, tern); orca owns its own task worktree and
 #     terminal, so it drops both treehouse and any other backend's session CLI;
 #   - node for t3code, whose adapter speaks MCP to the T3 server through
-#     bin/fm-t3-mcp.mjs.
+#     bin/fm-t3-mcp.mjs;
+#   - curl and jq for isx, whose adapter speaks MCP to the isx proxy through
+#     bin/fm-isx-mcp.sh; its crew instances hold the work, so it needs no
+#     treehouse.
 # Prints a single space-separated line and returns 0 for a known backend; an
 # unknown backend is refused there, printing nothing on stdout and returning 1.
 fm_backend_required_tools() {  # <backend>
@@ -1072,6 +1084,24 @@ fm_backend_validate_task_endpoint() {  # <meta-file> <task-id>
         return 1
       fi
       ;;
+    isx)
+      [ "$binding" = "$id" ] || {
+        echo "REFUSED: isx endpoint metadata for task $id lacks an exact task binding; preserving task state." >&2
+        return 1
+      }
+      # The instance holds the task's worktree, so worktree= names it too:
+      # isx:<instance>:<in-instance directory>.
+      workspace=$(fm_backend_meta_exact_value "$meta" isx_instance) || workspace=
+      thread=$(fm_backend_meta_exact_value "$meta" isx_task_id) || thread=
+      case "$workspace" in *[!a-z0-9-]*) workspace= ;; esac
+      case "$thread" in *[!A-Za-z0-9_-]*) thread= ;; esac
+      if [ -z "$workspace" ] || [ -z "$thread" ] \
+        || [ "$window" != "$workspace:$thread" ] \
+        || [ "${worktree#isx:"$workspace":}" = "$worktree" ]; then
+        echo "REFUSED: isx endpoint metadata for task $id is malformed or inconsistent; preserving task state." >&2
+        return 1
+      fi
+      ;;
   esac
   # shellcheck disable=SC2034 # Output globals are consumed by sourcing callers.
   FM_BACKEND_VALIDATED_BACKEND=$backend
@@ -1343,6 +1373,9 @@ fm_backend_source() {  # <name>
     hc)
       set -- fm-backend-hometag-lib.sh fm-composer-lib.sh fm-agent-process-lib.sh fm-session-lock-lib.sh fm-agy-process-lib.sh fm-gemini-lib.sh fm-hermes-process-lib.sh fm-cursor-lib.sh
       ;;
+    isx)
+      set -- fm-composer-lib.sh fm-isx-mcp.sh
+      ;;
     *)
       return 1
       ;;
@@ -1423,6 +1456,13 @@ fm_backend_source() {  # <name>
         _FM_BACKEND_HC_SOURCED=1
       fi
       ;;
+    isx)
+      if [ -z "${_FM_BACKEND_ISX_SOURCED:-}" ]; then
+        # shellcheck source=/dev/null
+        . "$adapter" || return 1
+        _FM_BACKEND_ISX_SOURCED=1
+      fi
+      ;;
   esac
 }
 
@@ -1500,6 +1540,7 @@ fm_backend_capture() {  # <backend> <target> <lines> [expected-label]
     t3code) fm_backend_t3code_capture "$@" ;;
     tern) fm_backend_tern_capture "$@" ;;
     hc) fm_backend_hc_capture "$@" ;;
+    isx) fm_backend_isx_capture "$@" ;;
     *) echo "error: no capture implementation for backend '$backend'" >&2; return 1 ;;
   esac
 }
@@ -1566,6 +1607,7 @@ fm_backend_send_key() {  # <backend> <target> <key> [expected-label]
     t3code) fm_backend_t3code_send_key "$@" ;;
     tern) fm_backend_tern_send_key "$@" ;;
     hc) fm_backend_hc_send_key "$@" ;;
+    isx) fm_backend_isx_send_key "$@" ;;
     *) echo "error: no send-key implementation for backend '$backend'" >&2; return 1 ;;
   esac
 }
@@ -1611,6 +1653,7 @@ fm_backend_send_text_submit() {  # <backend> <target> <text> <retries> <enter-sl
     t3code) fm_backend_t3code_send_text_submit "$@" || rc=$? ;;
     tern) fm_backend_tern_send_text_submit "$@" || rc=$? ;;
     hc) fm_backend_hc_send_text_submit "$@" || rc=$? ;;
+    isx) fm_backend_isx_send_text_submit "$@" || rc=$? ;;
     *) echo "error: no send-text implementation for backend '$backend'" >&2; rc=1 ;;
   esac
   fm_composer_dialog_sink_release
@@ -1648,6 +1691,7 @@ fm_backend_kill() {  # <backend> <target>
     t3code) fm_backend_t3code_kill "$1" ;;
     tern) fm_backend_tern_kill "$@" ;;
     hc) fm_backend_hc_kill "$@" ;;
+    isx) fm_backend_isx_kill "$1" ;;
     *) echo "error: no kill implementation for backend '$backend'" >&2; return 1 ;;
   esac
 }
@@ -1672,8 +1716,8 @@ fm_backend_worktree_path() {  # <backend> <worktree-id>
   esac
 }
 
-# fm_backend_busy_state: native busy/idle/unknown for Herdr, Rex, T3 Code, and
-# Tern; backends without a native primitive report unknown. Recorded-task consumers
+# fm_backend_busy_state: native busy/idle/unknown for Herdr, Rex, T3 Code,
+# Tern, and isx; backends without a native primitive report unknown. Recorded-task consumers
 # use fm-busy-lib.sh's shared classifier, which owns native-state precedence
 # and harness fallbacks. Delivery-only callers own their separate guards.
 # tern reads Tern's native agent list through `tern ctl` when a desktop window
@@ -1689,6 +1733,7 @@ fm_backend_busy_state() {  # <backend> <target>
     t3code) fm_backend_t3code_busy_state "$@" ;;
     tern) fm_backend_tern_busy_state "$@" ;;
     hc) fm_backend_hc_busy_state "$@" ;;
+    isx) fm_backend_isx_busy_state "$@" ;;
     *) printf 'unknown' ;;
   esac
 }
@@ -1720,6 +1765,7 @@ fm_backend_composer_state() {  # <backend> <target> [expected-label] -> empty|pe
     t3code) fm_backend_t3code_composer_state "$@" ;;
     tern) fm_backend_tern_composer_state "$@" ;;
     hc) fm_backend_hc_composer_state "$@" ;;
+    isx) fm_backend_isx_composer_state "$@" ;;
     *) printf 'unknown' ;;
   esac
 }
@@ -1794,6 +1840,10 @@ fm_backend_target_exists() {  # <backend> <target> [expected-label]
       fm_backend_source hc || return 1
       fm_backend_hc_target_ready "$target" "$expected_label"
       ;;
+    isx)
+      fm_backend_source isx || return 1
+      fm_backend_isx_target_exists "$target"
+      ;;
     *)
       return 1
       ;;
@@ -1840,6 +1890,7 @@ fm_backend_agent_state() {  # <backend> <target>
     t3code) fm_backend_t3code_agent_state "$target" ;;
     tern) fm_backend_tern_agent_state "$target" ;;
     hc) fm_backend_hc_agent_state "$target" ;;
+    isx) fm_backend_isx_agent_state "$target" ;;
     *) printf 'unverified' ;;
   esac
 }
@@ -1971,6 +2022,7 @@ fm_backend_runtime_check() {  # <backend>
   case "$1" in
     orca) fm_backend_orca_runtime_check ;;
     t3code) fm_backend_t3code_runtime_check ;;
+    isx) fm_backend_isx_runtime_check ;;
     *) return 0 ;;
   esac
 }
@@ -1979,6 +2031,7 @@ fm_backend_validate_harness() {  # <backend> <harness>
   fm_backend_source "$1" || return 1
   case "$1" in
     t3code) fm_backend_t3code_validate_harness "$2" ;;
+    isx) fm_backend_isx_validate_harness "$2" ;;
     *) return 0 ;;
   esac
 }

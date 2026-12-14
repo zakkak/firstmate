@@ -38,6 +38,8 @@
 #              an idle agent (Devin's revert picker) sends its later presses
 #              only after the first press rendered a running turn, and
 #              otherwise reports `cancel=not-running` having sent one press.
+#              On isx the interrupt is isx's `cancel_task` for the delegated
+#              task, with no key and no screen read (docs/isx-backend.md).
 #   exit       Stop the agent, preserving its terminal endpoint, worktree, and
 #              every uncommitted change. Interrupts first when the task reads
 #              busy, then submits the harness's exit command. Postcondition:
@@ -692,6 +694,13 @@ deliver_interrupt() {
     cancel=$(fm_backend_t3code_native_interrupt "$T") \
       || die "interrupt was not delivered to task $ID on $BACKEND"
     printf '%s' "${cancel:-unconfirmed}"
+    return 0
+  fi
+  # isx has no keys either: cancel_task ends the delegated task's turn.
+  if [ "$BACKEND" = isx ]; then
+    { fm_backend_source isx && fm_backend_isx_cancel "$T"; } \
+      || die "interrupt was not delivered to task $ID on $BACKEND"
+    printf 'cancel-task'
     return 0
   fi
   prepare_interrupt_ack

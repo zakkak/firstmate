@@ -316,7 +316,9 @@ REMOTE_HOST=$(meta_value remote_host)
 # A torn-down (or never-created) worktree has no current state to read. A
 # remote secondmate's recorded worktree is a path on ITS host, so the local
 # probe proves nothing for it - the remote arm below reads the true source.
-if [ -z "$REMOTE_HOST" ] && { [ -z "$WT" ] || [ ! -d "$WT" ]; }; then
+# An isx task's worktree lives in its crew instance (docs/isx-backend.md), and
+# its backend state below reads the instance itself.
+if [ -z "$REMOTE_HOST" ] && [ "$(meta_value backend)" != isx ] && { [ -z "$WT" ] || [ ! -d "$WT" ]; }; then
   emit unknown none "worktree gone (torn down?)"
 fi
 

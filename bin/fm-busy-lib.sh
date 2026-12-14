@@ -68,7 +68,7 @@
 #                    unknown invalidation fm-control writes after a Devin interrupt
 #   fm-recovery      a documented recovery reset after relaunch
 # Classifier-only sources (never written into a record):
-#   endpoint-gone, herdr-native, rex-native, t3code-native, tern-native, grok-regex, rovo-regex, agy-regex, muse-session-log,
+#   endpoint-gone, herdr-native, rex-native, t3code-native, isx-native, tern-native, grok-regex, rovo-regex, agy-regex, muse-session-log,
 #   cursor-transcript, missing, malformed, gen-mismatch, source-mismatch,
 #   kimi-unverified, codex-unverified, capture-failed, no-target,
 #   launch-prompt, launch-auth
@@ -78,7 +78,9 @@
 #   1. dead endpoint (fm_busy_classify_live only) -> dead endpoint-gone
 #   2. a t3code task: the T3 server's busy, idle, or unknown verdict
 #      (the provider reports it for claude and codex alike, and no
-#      shell sits in front of the agent)
+#      shell sits in front of the agent); an isx task likewise takes
+#      isx's own task state (bin/backends/isx.sh), since isx runs the
+#      delegated turn and no hook record exists
 #   3. standalone Kimi before verification       -> unknown kimi-unverified
 #   4. a valid, gen-matching, source-trusted record -> its state and source,
 #      UNLESS the record is still the untouched seed fm-spawn wrote at arm
@@ -1154,11 +1156,11 @@ fm_busy_classify() {  # <backend> <target> <harness> <id> <state-dir> [tail40] [
   # t3code first: the T3 server reports the session status for claude and
   # codex alike. Native uncertainty must not fall through to a stale idle
   # record or a harness-specific fallback.
-  if [ "$backend" = t3code ] && command -v fm_backend_busy_state >/dev/null 2>&1; then
+  if { [ "$backend" = t3code ] || [ "$backend" = isx ]; } && command -v fm_backend_busy_state >/dev/null 2>&1; then
     native=$(fm_backend_busy_state "$backend" "$target" 2>/dev/null || true)
     case "$native" in
       busy|idle|unknown)
-        printf '%s t3code-native' "$native"
+        printf '%s %s-native' "$native" "$backend"
         return 0
         ;;
     esac
@@ -1354,14 +1356,14 @@ fm_busy_classify_meta() {  # <meta-file> <id> <state-dir> [tail40]
   fm_busy_classify "$backend" "$target" "$harness" "$id" "$state" "$tail40"
 }
 
-# fm_busy_is_busy: boolean activity guard. T3 native uncertainty returns 0
+# fm_busy_is_busy: boolean activity guard. T3 and isx native uncertainty returns 0
 # to defer delivery until idle is proven. Other unknown sources, idle, and
 # dead return 1.
 fm_busy_is_busy() {  # <backend> <target> <harness> <id> <state-dir> [tail40]
   local verdict
   verdict=$(fm_busy_classify "$@")
   case "$verdict" in
-    busy\ *|unknown\ t3code-native) return 0 ;;
+    busy\ *|unknown\ t3code-native|unknown\ isx-native) return 0 ;;
     *) return 1 ;;
   esac
 }

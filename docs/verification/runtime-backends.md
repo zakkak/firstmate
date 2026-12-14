@@ -4007,3 +4007,27 @@ Real Herdr.app exercise on 2026-11-02: the official herdr-app 0.1.11 bundle (sha
 - A spawn with a real harness rather than the stand-in.
 - `send --wait`'s `started`/`working` proof against a real status-reporting harness; the lab run covered a non-reporting shell, whose verdict falls to the composer screen.
 - Native `status.state` reported by a real harness launched through `bin/fm-spawn.sh`.
+
+## isx
+
+No live isx verification exists: the adapter has not yet driven a real `isx mcp` server, coordinator instance, or crew instance.
+The adapter was written on 2026-12-14 against the `isx mcp` contract in incus-spawn `docs/MCP.md` at `v0.6.2-261-ge59dc1308`: the coordinator endpoint `https://mcp.isx.internal/mcp` with the `X-Isx-Instance-Secret` header from `/run/isx/instance-secret`, one connection per instance, structured refusals under `_meta["dev.incusspawn/error"]`, idempotency keys on `create_instance` and `delegate`, and `send_message` refused with `wrong_state` while a task runs.
+
+The portable suite pins Firstmate's side of that contract against a mocked stdio server selected with `FM_ISX_MCP_COMMAND`:
+
+```sh
+bash tests/fm-backend-isx.test.sh
+```
+
+```text
+1..6
+ok - isx spawn: one instance, prepared paths and base, the launch brief delegated with model and effort
+ok - isx spawn: idempotency keys reuse the instance and task after a failed or lost spawn
+ok - isx spawn: unmapped harnesses, no-mistakes delivery, and secondmates are refused before any instance exists
+ok - isx state: native busy/idle/dead, a line-exact status and report mirror, and interrupt as cancel_task
+ok - isx steer: the record rides into the instance inbox, a finished turn is continued, and the acknowledgement mirrors back
+ok - isx teardown: refuses dirty, unlanded, or left-behind crew work, destroys the instance only after the imported branch landed
+FM_TEST_COMPLETE
+```
+
+The mock reproduces only the shapes and refusal codes the adapter reads, so a passing suite does not prove the HTTP transport, the secret header, session-end behavior, or real delegated agents.

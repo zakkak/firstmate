@@ -4807,6 +4807,14 @@ EOF
     fi
   fi
 
+  # isx crew (docs/isx-backend.md): mirror each crew instance's status lines,
+  # report, and inbox acknowledgements into this home before the status scan
+  # below reads them. A home with no isx task pays one grep.
+  if grep -qx 'backend=isx' "$STATE"/*.meta 2>/dev/null && fm_backend_source isx; then
+    fm_backend_isx_sync_all "$STATE" "$DATA" 2>/dev/null || true
+    watcher_checkpoint
+  fi
+
   # On the first changed signal, linger one grace period and re-scan before
   # classifying: a crewmate's final status write and the same turn's turn-end
   # hook land seconds apart, and reporting them as separate actionable wakes

@@ -36,6 +36,7 @@
     "docs/t3code-backend.md",
     "docs/tern-backend.md",
     "docs/hc-backend.md",
+    "docs/isx-backend.md",
     "docs/remote-secondmates.md"
   ],
   "requiredOwnerPointers": [
@@ -113,6 +114,10 @@
     },
     {
       "source": "docs/hc-backend.md",
+      "target": "docs/verification/runtime-backends.md"
+    },
+    {
+      "source": "docs/isx-backend.md",
       "target": "docs/verification/runtime-backends.md"
     },
     {
@@ -363,6 +368,10 @@
     },
     {
       "path": "docs/hc-backend.md",
+      "audience": "operator-current"
+    },
+    {
+      "path": "docs/isx-backend.md",
       "audience": "operator-current"
     },
     {

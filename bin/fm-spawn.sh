@@ -3475,7 +3475,11 @@ if [ "$KIND" != secondmate ]; then
   EXCLUDE_TOOLS=$(fm_exclude_tools_check "$HARNESS" "$RAW_LAUNCH" "$CONFIG") || exit 1
 fi
 
-case "$HARNESS" in
+# An isx crew's agent runs inside its isx instance (docs/isx-backend.md), so
+# no harness executable is resolved on this machine for it.
+SPAWN_LOCAL_HARNESS=$HARNESS
+[ "$BACKEND" != isx ] || SPAWN_LOCAL_HARNESS=isx-delegated
+case "$SPAWN_LOCAL_HARNESS" in
 devin)
   DEVIN_BIN=$(command -v devin) || {
     echo "error: devin executable not found on PATH" >&2
@@ -3621,7 +3625,7 @@ OMP_PROFILE_PIN=$(fm_omp_profile_select "$HARNESS" "$CONFIG" "$OMP_PROFILE_MATE"
 if [ "$HARNESS" = omp ]; then
   omp_model_validate "$OMP_BIN" "$MODEL" "$OMP_PROFILE_PIN" || exit 1
 fi
-if [ "$HARNESS" = agy ]; then
+if [ "$HARNESS" = agy ] && [ "$BACKEND" != isx ]; then
   agy_model_validate "$AGY_BIN" "$MODEL" || exit 1
 fi
 # polytoken's model validation composes firstmate's model and effort axes into
@@ -3686,6 +3690,44 @@ if [ "$BACKEND" = t3code ]; then
   fi
   if [ -n "$WORKER_ACCOUNT" ]; then
     echo "error: backend=t3code cannot apply the $HARNESS worker account pin because T3's provider instance owns the account; select that instance in config/t3code-instances instead" >&2
+    exit 1
+  fi
+fi
+# isx starts the agent itself inside the crew instance, at full access, with
+# that template's own account and environment (docs/isx-backend.md), so the
+# same launch settings refuse here, as does a delivery the instance cannot
+# perform.
+if [ "$BACKEND" = isx ]; then
+  if [ "$RAW_LAUNCH" = 1 ]; then
+    echo "error: backend=isx cannot run a raw launch command because isx starts the agent itself; pass a harness name or choose another backend" >&2
+    exit 1
+  fi
+  if [ "$HARNESS" = claude ] && [ "$CLAUDE_PERMISSION_MODE" != bypass ]; then
+    echo "error: backend=isx runs claude with full access inside its instance and cannot honor config/claude-permission-mode=$CLAUDE_PERMISSION_MODE; remove that file or choose another backend" >&2
+    exit 1
+  fi
+  if [ "$HARNESS" = codex ] && [ "$CODEX_APPROVAL_MODE" != bypass ]; then
+    echo "error: backend=isx runs codex with full access inside its instance and cannot honor config/codex-approval-mode=$CODEX_APPROVAL_MODE; remove that file or choose another backend" >&2
+    exit 1
+  fi
+  if [ "$LAUNCH_ENV_ENABLED" = 1 ]; then
+    echo "error: backend=isx cannot apply config/launch-env-allowlist because the agent runs with its isx template's environment; remove that file or choose another backend" >&2
+    exit 1
+  fi
+  if [ -n "$EXCLUDE_TOOLS" ]; then
+    echo "error: backend=isx cannot apply config/crew-exclude-tools to an agent isx launches; remove that file or choose another backend" >&2
+    exit 1
+  fi
+  if [ -n "$WORKER_ACCOUNT" ]; then
+    echo "error: backend=isx cannot apply the $HARNESS worker account pin because the isx template owns the agent's account" >&2
+    exit 1
+  fi
+  if [ "$KIND" = ship ] && [ "$MODE" != direct-PR ] && [ "$MODE" != local-only ]; then
+    echo "error: backend=isx ships deliver only through direct-PR or local-only; mode=${MODE:-no-mistakes} would run the no-mistakes pipeline inside the crew instance, which is not supported" >&2
+    exit 1
+  fi
+  if [ "$EXTERNAL_REVIEW" != 0 ]; then
+    echo "error: backend=isx cannot deliver to an external-review forge" >&2
     exit 1
   fi
 fi
@@ -4454,13 +4496,13 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ]; then
   SPAWN_PROJECT_CAPACITY_ANY=$FM_PROJECT_CAPACITY_ANY
 fi
 if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] &&
-  { [ "$BACKEND" != orca ] || [ -n "$SPAWN_PROJECT_CAPACITY_ANY" ]; }; then
+  { { [ "$BACKEND" != orca ] && [ "$BACKEND" != isx ]; } || [ -n "$SPAWN_PROJECT_CAPACITY_ANY" ]; }; then
   SPAWN_TREEHOUSE_PROJECT_LOCK=$(fm_treehouse_project_lock_path "$PROJ_ABS") || {
     echo "error: could not resolve the shared Treehouse project lock for $PROJ_ABS" >&2
     exit 1
   }
   if ! fm_lock_try_acquire "$SPAWN_TREEHOUSE_PROJECT_LOCK"; then
-    if [ "$BACKEND" = orca ]; then
+    if [ "$BACKEND" = orca ] || [ "$BACKEND" = isx ]; then
       echo "error: another spawn or cleanup holds the shared project lock for $PROJ_ABS; refusing to race its capacity admission" >&2
     else
       echo "error: another Treehouse slot allocation or return is in progress for $PROJ_ABS; refusing to race it" >&2
@@ -4469,7 +4511,7 @@ if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] &&
   fi
   SPAWN_TREEHOUSE_PROJECT_LOCK_HELD=1
 fi
-if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ]; then
+if [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ] && [ "$BACKEND" != orca ] && [ "$BACKEND" != isx ]; then
   SPAWN_TREEHOUSE_ROOT=$(fm_treehouse_spawn_root "$FM_HOME") || {
     echo "error: could not resolve which Treehouse pool this home's clone of $PROJ_ABS uses" >&2
     exit 1
@@ -5173,6 +5215,116 @@ if [ -e "$STATE/$ID.backlog-close" ] || [ -L "$STATE/$ID.backlog-close" ]; then
   echo "error: task $ID has a pending authoritative backlog close at $STATE/$ID.backlog-close; finish or repair that close before dispatching a new worker" >&2
   exit 1
 fi
+
+# isx crew launch (docs/isx-backend.md; bin/backends/isx.sh owns the
+# primitives). The task runs in its own isx crew instance, so it has no local
+# endpoint, worktree, or harness launch: this creates the instance, prepares
+# its repository and the mirrored status, inbox, and data paths, delegates the
+# launch brief with an isx overlay, and publishes the task record. The shared
+# commit point at the end of this script then moves the backlog item and
+# reports success exactly as for a local launch. Idempotency keys derived from
+# the home and task id make a spawn re-run after a crash reuse the instance and
+# task it already made instead of making new ones.
+spawn_isx_launch() {
+  local template_row template isx_dir agent instance task landing base_sha='' base_ref='' base_branch='' bundle=''
+  local isx_brief isx_input
+  if [ "$RELAUNCH" -eq 1 ]; then
+    echo "error: backend=isx cannot relaunch task $ID: its agent runs inside the crew instance; steer it, or clean the task up and spawn again" >&2
+    exit 1
+  fi
+  template_row=$(fm_backend_isx_template_for "$CONFIG" "$(basename "$PROJ_ABS")") || exit 1
+  template=${template_row%%$'\t'*}
+  isx_dir=${template_row#*$'\t'}
+  agent=$(fm_backend_isx_agent_for_harness "$HARNESS") || exit 1
+  fm_backend_isx_template_ready "$template" "$agent" || exit 1
+  if [ "$KIND" = ship ] && [ "$MODE" = local-only ]; then
+    # A local-only ship lands on the coordinator's own landing branch, so it
+    # starts from exactly that commit, carried over when origin lacks it.
+    landing=$(fm_backend_isx_landing_branch "$PROJ_ABS" "$BASE_BRANCH") || {
+      echo "error: cannot determine the landing branch of $PROJ_ABS for local-only task $ID" >&2
+      exit 1
+    }
+    base_ref="refs/heads/$landing"
+    base_sha=$(git -C "$PROJ_ABS" rev-parse --verify --quiet "$base_ref^{commit}") || {
+      echo "error: $PROJ_ABS has no local branch $landing for local-only task $ID to start from" >&2
+      exit 1
+    }
+    bundle=$(git -C "$PROJ_ABS" bundle create - "$base_ref" --not --remotes 2>/dev/null | fm_backend_isx_b64e) || bundle=
+  else
+    base_branch=$BASE_BRANCH
+  fi
+  instance=$(fm_backend_isx_create "$template" "$(fm_backend_isx_name_hint "$ID")" "firstmate $KIND $ID" \
+    "$(fm_backend_isx_key "$FM_HOME" "$ID" instance)") || {
+    echo "error: isx could not create a crew instance from template $template for $ID" >&2
+    exit 1
+  }
+  fm_backend_isx_prepare "$instance" "$isx_dir" "$STATE" "$DATA" "$ID" "$base_sha" "$base_ref" "$base_branch" "$bundle" || {
+    echo "error: crew instance $instance for $ID could not be prepared at $isx_dir; re-run the spawn to retry in the same instance, or destroy it in isx" >&2
+    exit 1
+  }
+  isx_brief="$DATA/$ID/isx-launch-brief.md"
+  isx_input="$DATA/$ID/isx-launch-input.txt"
+  {
+    cat "$BRIEF"
+    cat <<ISXEOF
+
+# isx crew instance
+You run inside a disposable isx crew instance, not on the machine firstmate runs on.
+Your launch directory, \`$isx_dir\`, is this instance's own clone of the project and is the isolated task worktree the setup check refers to.
+The status file, steering inbox, and task data directory named above exist at the same paths inside this instance, and firstmate mirrors them from here, so use them exactly as written.
+Firstmate's own scripts are not installed in this instance: read steering records directly and skip any optional step that runs one of them.
+ISXEOF
+  } > "$isx_brief" || exit 1
+  "$FM_ROOT/bin/fm-operational-input.sh" encode launch-brief < "$isx_brief" > "$isx_input" || {
+    echo "error: the launch brief for $ID could not be encoded" >&2
+    exit 1
+  }
+  task=$(fm_backend_isx_delegate "$instance" "$agent" "$isx_dir" "$MODEL" "$EFFORT" "$KIND" \
+    "$(fm_backend_isx_key "$FM_HOME" "$ID" delegate)" "$isx_input") || {
+    echo "error: isx could not delegate $ID to $agent in crew instance $instance; re-run the spawn to retry in the same instance, or destroy it in isx" >&2
+    exit 1
+  }
+  WT="isx:$instance:$isx_dir"
+  T="$instance:$task"
+  META_WINDOW=$T
+  SPAWN_GEN="s$(date +%s).${BASHPID:-$$}.$RANDOM"
+  SPAWN_META_TMP="$STATE/.$ID.meta.spawn.${BASHPID:-$$}"
+  SPAWN_FRESH_COMMIT_PENDING=1
+  {
+    echo "window=$T"
+    echo "endpoint_task_id=$ID"
+    echo "worktree=$WT"
+    echo "project=$PROJ_ABS"
+    echo "harness=$HARNESS"
+    echo "kind=$KIND"
+    [ -z "$MODE" ] || echo "mode=$MODE"
+    [ -z "$YOLO" ] || echo "yolo=$YOLO"
+    [ -z "${BRANCH:-}" ] || echo "branch=$BRANCH"
+    [ -z "$BASE_BRANCH" ] || echo "base_branch=$BASE_BRANCH"
+    [ -z "$UPSTREAM_CONSENT" ] || echo "upstream_consent=$UPSTREAM_CONSENT"
+    [ -z "$CLOSES" ] || echo "closes=$CLOSES"
+    echo "model=${MODEL:-default}"
+    echo "effort=${EFFORT:-default}"
+    [ -z "$DISPATCH_OVERRIDE" ] || printf 'dispatch_override=%s\n' "$DISPATCH_OVERRIDE"
+    echo "spawn_gen=$SPAWN_GEN"
+    echo "backend=isx"
+    echo "isx_instance=$instance"
+    echo "isx_task_id=$task"
+    echo "isx_template=$template"
+  } >"$SPAWN_META_TMP" || {
+    echo "error: task record for $ID could not be prepared at $SPAWN_META_TMP" >&2
+    exit 1
+  }
+  if ! fm_backlog_atomic_transition publish "$SPAWN_META_TMP" "$STATE/$ID.meta" "task record" "$STATE"; then
+    echo "error: task record for $ID could not be published ($FM_BACKLOG_TRANSITION_ERROR)" >&2
+    exit 1
+  fi
+  SPAWN_META_TMP=
+}
+
+# The local endpoint path runs from here to its matching `else`, where an isx
+# crew is launched instead (spawn_isx_launch above).
+if [ "$BACKEND" != isx ]; then
 
 # Lease outside the terminal so the slot survives loss of its processes.
 spawn_lease_task_slot() {
@@ -7755,6 +7907,10 @@ if [ "$RELAUNCH" -eq 0 ]; then
   fi
   SPAWN_META_TMP=
 fi
+else
+  # The end of the local endpoint path: an isx crew is launched and recorded here.
+  spawn_isx_launch
+fi
 
 # Fuse the backlog In-flight transition into the publication that just created
 # the record (bin/fm-backlog-transition-lib.sh owns the invariant). It runs under
@@ -7837,6 +7993,10 @@ if [ "$SPAWN_TASK_SET_LOCK_HELD" = 1 ]; then
 fi
 "$SCRIPT_DIR/fm-home-summary-refresh.sh" --best-effort || true
 [ "$BACKEND" = orca ] && ORCA_ABORT_CLEANUP=0
+
+# Local launch delivery, through the per-harness readiness gates below; an isx
+# crew's brief was already delegated, so it goes straight to the commit point.
+if [ "$BACKEND" != isx ]; then
 
 sq_brief=$(shell_quote "$BRIEF")
 sq_turnend=$(shell_quote "$TURNEND")
@@ -8566,6 +8726,7 @@ if [ "$HARNESS" = abacusai ] && [ "$RAW_LAUNCH" -eq 0 ]; then
     abacusai_spawn_fail "$ABACUSAI_GATE_DETAIL"
     exit 1
   fi
+fi
 fi
 
 if [ "$KIND" = secondmate ] && [ "${FM_SKIP_SECONDMATE_INHERIT:-0}" != 1 ]; then

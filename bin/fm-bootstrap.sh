@@ -916,7 +916,7 @@ missing_tool_diagnostic() {
 # Required-tool detection follows the RESOLVED backend, not a one-size default:
 # a universal toolchain every home needs plus the backend-specific delta owned by
 # fm_backend_required_tools (bin/fm-backend.sh). So a herdr/zellij/cmux/tern home is
-# never told tmux is missing, and only orca drops treehouse. A backend value with
+# never told tmux is missing, and only orca and isx drop treehouse. A backend value with
 # no verified dependency set is reported before the universal checks continue.
 COMMON_TOOLS="node git gh no-mistakes gh-axi chrome-devtools-axi tasks-axi quota-axi"
 BACKEND=$(fm_backend_name)
@@ -1545,9 +1545,9 @@ detect_local_tools() {
     command -v "$t" >/dev/null || missing_tool_diagnostic "$t"
   done
   # The treehouse version-floor and lease/root upgrade check is only relevant when
-  # the resolved backend actually requires treehouse (every backend except orca,
-  # which owns its own worktrees); an orca home must not be told to upgrade a
-  # provider it never uses.
+  # the resolved backend actually requires treehouse (every backend except orca
+  # and isx, which own their own worktrees); such a home must not be told to
+  # upgrade a provider it never uses.
   if fm_backend_list_contains "$TOOLS" treehouse \
     && command -v treehouse >/dev/null 2>&1; then
     if ! tool_version_at_least treehouse "$TREEHOUSE_MIN"; then

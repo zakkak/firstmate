@@ -3810,6 +3810,13 @@ if [ "$KIND" = secondmate ] && [ "$FORCE" = "--force" ]; then
   cleanup_firstmate_home_children "$HOME_PATH" || exit $?
 fi
 
+# An isx crew writes its status and report inside its instance; one last
+# mirror round brings them here before the gates below read them.
+if [ "$BACKEND" = isx ] && [ "$TEARDOWN_WINDOWLESS" != 1 ]; then
+  fm_backend_isx_sync "$STATE" "$DATA" "$ID" \
+    || echo "warning: could not mirror task $ID's status and report from its isx instance" >&2
+fi
+
 if [ "$KIND" = scout ] && [ "$FORCE" != "--force" ]; then
   REPORT="$DATA/$ID/report.md"
   if [ ! -f "$REPORT" ]; then
@@ -3871,6 +3878,22 @@ if [ "$BACKEND" = orca ] && [ "$KIND" != scout ] && [ "$KIND" != secondmate ] &&
   fi
   require_orca_worktree_path_match "$ORCA_WORKTREE_ID" "$WT" || exit 1
   ORCA_PATH_MATCH_VERIFIED=1
+fi
+
+# An isx ship's worktree is its crew instance, which the destroy below takes
+# with it, so the landed-work test runs there (bin/backends/isx.sh's
+# fm_backend_isx_landed): a clean copy whose HEAD and local branches are each
+# pushed or already in the project's landing branch.
+teardown_isx_require_landed() {
+  local reason
+  if ! reason=$(fm_backend_isx_landed "$META"); then
+    echo "REFUSED: isx ship task $ID: $reason." >&2
+    echo "Land or push the work from its crew instance, or get explicit OK to discard, then --force." >&2
+    return 1
+  fi
+}
+if [ "$BACKEND" = isx ] && [ "$KIND" = ship ] && [ "$FORCE" != "--force" ]; then
+  teardown_isx_require_landed || exit 1
 fi
 
 if teardown_owns_worktree && [ -d "$WT" ] && [ "$FORCE" != "--force" ]; then
@@ -4040,6 +4063,20 @@ fi
 # returning it on either backend path.
 if teardown_owns_worktree && [ -d "$WT" ] && [ "$FORCE" != "--force" ]; then
   validate_worktree_teardown_safety || exit 1
+fi
+# The isx counterpart: stop the delegated turn, then prove again, because the
+# worker could have committed after the first proof.
+if [ "$BACKEND" = isx ] && [ "$TEARDOWN_WINDOWLESS" != 1 ]; then
+  if ! fm_backend_isx_cancel "$T"; then
+    if [ "$FORCE" != "--force" ]; then
+      echo "error: could not stop isx task $T for $ID; retaining every durable task record" >&2
+      exit 1
+    fi
+    echo "warning: could not stop isx task $T for $ID; continuing under --force" >&2
+  fi
+  if [ "$KIND" = ship ] && [ "$FORCE" != "--force" ]; then
+    teardown_isx_require_landed || exit 1
+  fi
 fi
 
 if [ "$TEARDOWN_BACKLOG_APPLIES" = 1 ]; then
@@ -4222,6 +4259,13 @@ elif [ "$BACKEND" != orca ] && [ "$BACKEND" != t3code ] && [ "$BACKEND" != herdr
   fm_backend_kill "$BACKEND" "$T" "$(meta_value "$META" zellij_tab_id)" "fm-$ID" \
     || endpoint_close_refusal "$ID" "$BACKEND" "$T" 1 || exit 1
 fi
+# Best-effort, like the local branch drop above: a local-only isx ship's
+# branch was imported into the project at its ready report. `-d` keeps a
+# branch the project has not merged.
+if [ "$BACKEND" = isx ] && [ "$KIND" = ship ] && [ "$MODE" = local-only ] && [ -n "$PROJ" ]; then
+  isx_branch=$(meta_value "$META" branch)
+  [ -z "$isx_branch" ] || git -C "$PROJ" branch -d "$isx_branch" >/dev/null 2>&1 || true
+fi
 if [ "$KIND" != secondmate ]; then
   if ! FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" \
       "$SCRIPT_DIR/fm-inactive-reconcile.sh" report "$ID"; then
@@ -4300,7 +4344,9 @@ rm -f "$STATE/$ID.turn-ended" "$STATE/$ID.progress" \
   "$STATE/$ID.review-park" "$STATE/.review-park-closed-$ID" \
   "$STATE/$ID.pr-register-timed-out" \
   "$STATE/.$ID.branch-outcome-index" "$STATE/.parked-gate-wake-$ID" \
-  "$STATE/.secondmate-relaunch-$ID" "$STATE/.secondmate-relaunch-bound-$ID"
+  "$STATE/.secondmate-relaunch-$ID" "$STATE/.secondmate-relaunch-bound-$ID" \
+  "$STATE/$ID.isx-status-offset" "$STATE/$ID.isx-report-sum"
+rm -rf "$STATE/.$ID.isx-sync.lock"
 # kiro's per-task home is a directory (its relocated KIRO_HOME holds the hook
 # agent config, the trust setting, and this task's sessions), so it needs a
 # recursive removal rather than the file rm above.

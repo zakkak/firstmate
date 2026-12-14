@@ -1163,6 +1163,38 @@ fm_dod_named_head_reachable_outside_worktree() {  # <worktree> <project> <mode> 
   fm_dod_named_head_on_surviving_ref "$@"
 }
 
+# The isx arm of the gate below: the worker copy lives in an isx crew
+# instance (docs/isx-backend.md), so bin/backends/isx.sh's
+# fm_backend_isx_accept_done proves the named head there - on a remote branch
+# for direct-PR, imported into the project as the ship branch for local-only,
+# whose head is then pinned exactly as for a local copy.
+fm_dod_accept_isx_ship_done() {  # <mode> <meta> <state> <id> <captured-meta> [control-locked|meta-locked]
+  local mode=$1 meta=$2 state=$3 id=$4 captured=$5 out
+  if ! declare -F fm_backend_source >/dev/null 2>&1; then
+    # shellcheck source=bin/fm-backend.sh
+    . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fm-backend.sh" || {
+      printf '%s\n' "named head cannot be verified: the isx adapter is unavailable"
+      return 1
+    }
+  fi
+  fm_backend_source isx || {
+    printf '%s\n' "named head cannot be verified: the isx adapter is unavailable"
+    return 1
+  }
+  out=$(fm_backend_isx_accept_done "$mode" "$meta") || {
+    printf '%s\n' "$out"
+    return 1
+  }
+  if [ "$mode" = local-only ]; then
+    if [ -z "$state" ] || [ -z "$id" ] \
+      || ! fm_dod_pin_local_done_head "$state" "$id" "$meta" "$out" "$captured" "${6:-}"; then
+      printf '%s\n' "local-only done head could not be recorded or differs from the recorded head; revised work requires a new task/approval record"
+      return 1
+    fi
+  fi
+  return 0
+}
+
 # 0 when <line> is not a ship done: to gate, when the task's meta records
 # forge=external and fm_dod_accept_external_review_done accepts it, when it
 # names the task's recorded PR whose head the forge holds, when it names a
@@ -1193,6 +1225,10 @@ fm_dod_accept_ship_done() {  # <kind> <mode> <worktree> <project> <line> [<state
   if url=$(fm_dod_pr_url_from_done_note "$(status_line_note "$line")") \
     && fm_dod_recorded_pr_on_forge "$state" "$id" "$meta" "$mode" "$url"; then
     return 0
+  fi
+  if [ -n "$meta" ] && [ "$(fm_dod_meta_value "$meta" backend)" = isx ]; then
+    fm_dod_accept_isx_ship_done "$mode" "$meta" "$state" "$id" "$captured" "${9:-}"
+    return
   fi
   if [ -z "$wt" ] || [ ! -d "$wt" ]; then
     printf '%s\n' "named head cannot be verified: worktree missing"
