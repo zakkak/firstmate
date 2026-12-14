@@ -1918,7 +1918,7 @@ test_root_memory_limit_reports_a_named_death() {
   # Control: with no memory limit the same allocator succeeds, so a memory
   # death below can only come from the enforced cap.
   rc=0
-  out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 \
+  out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 FM_LINT_UNCAPPED=1 \
     FM_TEST_STUB_LOG="$stub_log" \
     "$LINT" --telemetry "$tmp/control.tsv" "$ok" "$hoarder" 2>&1) || rc=$?
   [ "$rc" -eq 0 ] || fail "the allocator failed without any memory limit"$'\n'"$out"
@@ -1950,12 +1950,82 @@ test_root_memory_limit_reports_a_named_death() {
   pass "a root refused by its enforced memory limit fails by name with a memory reason"
 }
 
+test_local_lint_caps_memory_by_default() {
+  local tmp fakebin stub_log out rc hoarder ok
+  tmp=$(fm_test_tmproot fm-lint-local-cap)
+  fakebin=$(fm_fakebin "$tmp")
+  fm_lint_stub_reactive_shellcheck "$fakebin"
+  stub_log="$tmp/stub.log"
+  hoarder="$tmp/hoarder.sh"
+  ok="$tmp/ok.sh"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$hoarder"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$ok"
+
+  if ( ulimit -v 65536 ) 2>/dev/null; then
+    # Without FM_LINT_REQUIRE_BOUNDS the host-accepted limit still applies:
+    # the 512 MiB hoarder dies under a 256 MiB cap and is named, with no
+    # deadline recorded.
+    rc=0
+    out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 FM_LINT_REQUIRE_BOUNDS=0 \
+      FM_LINT_ROOT_MEMORY_KIB=262144 FM_TEST_STUB_LOG="$stub_log" \
+      "$LINT" --telemetry "$tmp/local.tsv" "$ok" "$hoarder" 2>&1) || rc=$?
+    [ "$rc" -ne 0 ] || fail "a local root over its default memory limit unexpectedly passed"$'\n'"$out"
+    assert_contains "$out" "hoarder.sh" "the locally capped root was not named"
+    assert_contains "$out" "reason=memory" "the local memory-limit death was not classified as memory"
+    grep -q $'^meta\troot_memory_limit_kib\t262144$' "$tmp/local.roots.tsv" \
+      || fail "the local run did not record its memory limit"
+    grep -q $'^meta\troot_deadline_seconds\tunbounded$' "$tmp/local.roots.tsv" \
+      || fail "the local run unexpectedly applied the CI deadline"
+    awk -F '\t' '$1 == "end" && $3 ~ /ok\.sh$/ && $10 == "ok" { found=1 } END { exit !found }' \
+      "$tmp/local.roots.tsv" || fail "the local cap lost the clean root"
+
+    # FM_LINT_UNCAPPED=1 opts a local run out of the limit.
+    rc=0
+    out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 FM_LINT_REQUIRE_BOUNDS=0 FM_LINT_UNCAPPED=1 \
+      FM_LINT_ROOT_MEMORY_KIB=262144 FM_TEST_STUB_LOG="$stub_log" \
+      "$LINT" --telemetry "$tmp/uncapped.tsv" "$ok" "$hoarder" 2>&1) || rc=$?
+    [ "$rc" -eq 0 ] || fail "FM_LINT_UNCAPPED=1 did not lift the local memory limit"$'\n'"$out"
+    grep -q $'^meta\troot_memory_limit_kib\tunbounded$' "$tmp/uncapped.roots.tsv" \
+      || fail "the opted-out run still recorded a memory limit"
+
+    # FM_LINT_REQUIRE_BOUNDS=1 ignores the opt-out.
+    rc=0
+    out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 FM_LINT_REQUIRE_BOUNDS=1 FM_LINT_UNCAPPED=1 \
+      FM_LINT_ROOT_MEMORY_KIB=262144 FM_TEST_STUB_LOG="$stub_log" \
+      "$LINT" --telemetry "$tmp/required.tsv" "$ok" "$hoarder" 2>&1) || rc=$?
+    [ "$rc" -ne 0 ] || fail "FM_LINT_UNCAPPED=1 lifted the limit under FM_LINT_REQUIRE_BOUNDS=1"
+    grep -q $'^meta\tbounds_enforced\t1$' "$tmp/required.roots.tsv" \
+      || fail "FM_LINT_UNCAPPED=1 disabled required bounds"
+
+    # A limit above the inherited hard limit is rejected by the host, so the
+    # local run warns once and lints uncapped instead of refusing.
+    rc=0
+    out=$(ulimit -v 4194304 && PATH="$fakebin:$PATH" FM_LINT_JOBS=1 FM_LINT_REQUIRE_BOUNDS=0 \
+      FM_LINT_ROOT_MEMORY_KIB=8388608 FM_TEST_STUB_LOG="$stub_log" \
+      "$LINT" --telemetry "$tmp/rejected.tsv" "$ok" 2>&1) || rc=$?
+  else
+    # The host rejects the address-space limit outright (macOS).
+    rc=0
+    out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 FM_LINT_REQUIRE_BOUNDS=0 \
+      FM_TEST_STUB_LOG="$stub_log" \
+      "$LINT" --telemetry "$tmp/rejected.tsv" "$ok" 2>&1) || rc=$?
+  fi
+  [ "$rc" -eq 0 ] || fail "a host-rejected local memory limit refused lint"$'\n'"$out"
+  [ "$(grep -c 'rejects the per-root memory limit' <<< "$out")" -eq 1 ] \
+    || fail "a host-rejected local memory limit did not warn exactly once"$'\n'"$out"
+  grep -q $'^meta\troot_memory_limit_kib\tunbounded$' "$tmp/rejected.roots.tsv" \
+    || fail "the warned run recorded a memory limit it could not apply"
+  awk -F '\t' '$1 == "end" && $3 ~ /ok\.sh$/ && $10 == "ok" { found=1 } END { exit !found }' \
+    "$tmp/rejected.roots.tsv" || fail "the warned uncapped run did not lint its root"
+  pass "local lint caps memory by default, honors FM_LINT_UNCAPPED, and warns when the host rejects the cap"
+}
+
 test_memory_failure_retries_without_external_sources() {
   local tmp fakebin fixture out rc log rss_kib require_bounds=0 mode
-  local -a modes=(0)
+  local -a modes=(uncapped)
   if fm_lint_bounds_supported; then
     require_bounds=1
-    modes=(1 0)
+    modes=(required local uncapped)
   fi
   tmp=$(fm_test_tmproot fm-lint-memory-fallback)
   fakebin=$(fm_fakebin "$tmp")
@@ -1990,7 +2060,9 @@ SH
   for mode in "${modes[@]}"; do
     : > "$log"
     rc=0
-    out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 FM_LINT_REQUIRE_BOUNDS="$mode" \
+    out=$(PATH="$fakebin:$PATH" FM_LINT_JOBS=1 \
+      FM_LINT_REQUIRE_BOUNDS="$([ "$mode" = required ] && echo 1 || echo 0)" \
+      FM_LINT_UNCAPPED="$([ "$mode" = uncapped ] && echo 1 || echo 0)" \
       FM_TEST_FALLBACK_LOG="$log" "$LINT" --telemetry "$tmp/pass.$mode.tsv" "$fixture" 2>&1) || rc=$?
     [ "$rc" -eq 0 ] || fail "a clean no-source fallback did not pass (bounded=$mode)"$'\n'"$out"
     assert_grep $'source_directives\t1' "$tmp/pass.$mode.tsv" "telemetry lost the root's source directive"
@@ -2005,10 +2077,16 @@ SH
     awk -F '\t' '$1 == "end" && $3 ~ /teardown\.sh$/ && $9 == 0 && $10 == "memory-fallback" { found=1 } END { exit !found }' \
       "$tmp/pass.$mode.roots.tsv" || fail "the clean fallback was not recorded distinctly"
     rss_kib=$(awk -F '\t' '$1 == "end" && $3 ~ /teardown\.sh$/ { print $11 }' "$tmp/pass.$mode.roots.tsv")
-    if [ "$mode" -eq 1 ]; then
+    if [ "$mode" = required ]; then
       assert_grep $'meta\tbounds_enforced\t1' "$tmp/pass.$mode.roots.tsv" \
         "the bounded fallback did not enforce bounds"
       case "$rss_kib" in ''|*[!0-9]*) fail "the fallback attempts lost per-root RSS reporting: $rss_kib" ;; esac
+    elif [ "$mode" = local ]; then
+      assert_grep $'meta\tbounds_enforced\t0' "$tmp/pass.$mode.roots.tsv" \
+        "the local fallback unexpectedly enforced the deadline"
+      assert_grep $'meta\troot_memory_limit_kib\t12582912' "$tmp/pass.$mode.roots.tsv" \
+        "the local fallback did not run under the default memory limit"
+      case "$rss_kib" in ''|*[!0-9]*) fail "the local fallback attempts lost per-root RSS reporting: $rss_kib" ;; esac
     else
       assert_grep $'meta\tbounds_enforced\t0' "$tmp/pass.$mode.roots.tsv" \
         "the unbounded fallback unexpectedly enforced bounds"
@@ -2366,8 +2444,13 @@ test_roots_sidecar_records_per_root_lifecycle() {
     || fail "the sidecar did not record the timing mechanism"
   grep -q $'^meta\troot_deadline_seconds\tunbounded$' "$roots_log" \
     || fail "the sidecar did not record the unbounded deadline state"
-  grep -q $'^meta\troot_memory_limit_kib\tunbounded$' "$roots_log" \
-    || fail "the sidecar did not record the unbounded memory state"
+  if ( ulimit -v 12582912 ) 2>/dev/null; then
+    grep -q $'^meta\troot_memory_limit_kib\t12582912$' "$roots_log" \
+      || fail "the sidecar did not record the local default memory limit"
+  else
+    grep -q $'^meta\troot_memory_limit_kib\tunbounded$' "$roots_log" \
+      || fail "the sidecar did not record the unbounded memory state"
+  fi
   grep -q $'^meta\troots_completed\t3$' "$roots_log" \
     || fail "the sidecar did not count three completed roots"
   [ "$(grep -c '^begin' "$roots_log")" -eq 3 ] \
@@ -2472,6 +2555,7 @@ test_jobs_are_deterministic_and_complete
 test_worker_trees_stop_on_signal
 test_root_deadline_names_the_root_and_reaps_the_tree
 test_root_memory_limit_reports_a_named_death
+test_local_lint_caps_memory_by_default
 test_memory_failure_retries_without_external_sources
 test_memory_fallback_spends_only_the_remaining_root_deadline
 test_memory_evidence_outranks_findings_and_signal_reasons

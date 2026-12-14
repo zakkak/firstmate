@@ -78,14 +78,19 @@
 # actually bound a probe command and that the host accepts the memory limit
 # BEFORE any root starts; when either check fails the run refuses with a
 # named error, so a required-bounds run never lints uncapped. Without
-# FM_LINT_REQUIRE_BOUNDS (a local developer lint, where hosts like macOS
-# cannot apply the address-space limit at all) each root still runs in its
-# own ShellCheck process with identical diagnostics, just unbounded.
+# FM_LINT_REQUIRE_BOUNDS (a local developer lint) each root still runs in its
+# own ShellCheck process with identical diagnostics under the same per-root
+# address-space limit, probed the same way, but with no wall deadline, since
+# one source-following root can otherwise exhaust a whole host's memory.
+# Where the host rejects the limit (macOS, for one) local lint prints a
+# one-line warning and runs unbounded. FM_LINT_UNCAPPED=1 opts a local run
+# out of the limit; FM_LINT_REQUIRE_BOUNDS=1 ignores it.
 #
 # If a source-following root exits with a memory failure, it is retried once
-# without --external-sources under the same memory limit and only the time
-# left in that root's original deadline; with under a second left, the
-# memory failure stands without a retry. A clean retry passes
+# without --external-sources under the same memory limit and, under
+# FM_LINT_REQUIRE_BOUNDS, only the time left in that root's original
+# deadline; with under a second left, the memory failure stands without a
+# retry. A clean retry passes
 # with an explicit memory-fallback reason and warning; only the same
 # cross-file-dependent codes omitted in local no-source lint are excluded.
 # Other findings and failed retries still fail lint. The retry's diagnostics
@@ -270,6 +275,14 @@ fm_lint_exec_root() {  # <path> <stdout-file> <stderr-file> <rss-file> <seconds>
         "$seconds" "$FM_LINT_INTERNAL_GRACE" \
         "${BASH:-bash}" "$SELF" --internal-root "$rss_file" "$FM_LINT_INTERNAL_MEMORY_KIB" \
         "$FM_LINT_SHELLCHECK" "$@" -- "$path" ) > "$root_out" 2> "$root_err" &
+    FM_LINT_WORKER_RUN_PID=$!
+    wait "$FM_LINT_WORKER_RUN_PID" || invocation_rc=$?
+    FM_LINT_WORKER_RUN_PID=
+  elif [ "${FM_LINT_INTERNAL_MEMORY_CAPPED:-0}" = 1 ]; then
+    # Local default: the same per-root address-space payload without the
+    # watchdog, so the root stays in the worker's killable group.
+    "${BASH:-bash}" "$SELF" --internal-root "$rss_file" "$FM_LINT_INTERNAL_MEMORY_KIB" \
+      "$FM_LINT_SHELLCHECK" "$@" -- "$path" > "$root_out" 2> "$root_err" &
     FM_LINT_WORKER_RUN_PID=$!
     wait "$FM_LINT_WORKER_RUN_PID" || invocation_rc=$?
     FM_LINT_WORKER_RUN_PID=
@@ -1137,7 +1150,9 @@ fi
 # watchdog is probed and the host's acceptance of ulimit -v is checked before
 # any root starts; failed checks refuse with a named error. A required-bounds run
 # never lints uncapped. Without it each root still runs alone in its own
-# ShellCheck process, unbounded, for local developer lint.
+# ShellCheck process under the probed memory limit and no deadline, or
+# unbounded with a warning when the host rejects the limit or
+# FM_LINT_UNCAPPED=1 opts out.
 ROOT_SECONDS=${FM_LINT_ROOT_SECONDS:-1200}
 ROOT_GRACE=${FM_LINT_ROOT_GRACE:-5}
 # 12 GiB of virtual address space per analysis process. ulimit -v caps
@@ -1208,6 +1223,20 @@ if [ "$ROOT_COUNT" -gt 0 ] && [ "${FM_LINT_REQUIRE_BOUNDS:-0}" = 1 ]; then
   fi
 fi
 
+# Local default: the same per-root memory limit and probe, without the
+# deadline. A rejected limit warns and keeps the unbounded local run.
+MEMORY_CAPPED=0
+if [ "$BOUND_MECH" != none ]; then
+  MEMORY_CAPPED=1
+elif [ "$ROOT_COUNT" -gt 0 ] && [ "${FM_LINT_UNCAPPED:-0}" != 1 ]; then
+  if ( ulimit -v "$ROOT_MEMORY_KIB" ) 2>/dev/null; then
+    MEMORY_CAPPED=1
+  else
+    printf 'fm-lint.sh: warning: this host rejects the per-root memory limit FM_LINT_ROOT_MEMORY_KIB=%s KiB (ulimit -v); linting uncapped.\n' \
+      "$ROOT_MEMORY_KIB" >&2
+  fi
+fi
+
 PROGRESS=0
 if [ -n "$PARTITION" ]; then
   PROGRESS=1
@@ -1261,6 +1290,7 @@ else
   root_deadline_meta=unbounded
   root_grace_meta=unbounded
   root_memory_meta=unbounded
+  [ "$MEMORY_CAPPED" -eq 0 ] || root_memory_meta=$ROOT_MEMORY_KIB
 fi
 {
   printf 'format\t%s\n' 'fm-lint-roots-v1'
@@ -1385,6 +1415,7 @@ fm_lint_run_worker() {  # <worker-index>
     FM_LINT_INTERNAL_FOLLOW_SOURCES="$FOLLOW_SOURCES"
     FM_LINT_INTERNAL_EXCLUDE="$EXCLUDE_CODES"
     FM_LINT_INTERNAL_BOUNDED="$BOUND_MECH"
+    FM_LINT_INTERNAL_MEMORY_CAPPED="$MEMORY_CAPPED"
     FM_LINT_INTERNAL_MEMORY_KIB="$ROOT_MEMORY_KIB"
     FM_LINT_INTERNAL_ROOT_SECS="$ROOT_SECONDS"
     FM_LINT_INTERNAL_GRACE="$ROOT_GRACE"
